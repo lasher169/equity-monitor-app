@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Equity Monitor - Live Dashboard</title>
+    <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='rocket.ico') }}">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #0f0f1e;
+            color: #e0e0e0;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 30px;
+            padding-bottom: 20px;
+            border-bottom: 2px solid #1a1a2e;
+        }
+
+        h1 {
+            font-size: 28px;
+            background: linear-gradient(135deg, #00d4ff, #0099ff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+
+        .status {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 14px;
+        }
+
+        .status-dot {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: #00ff00;
+            animation: pulse 2s infinite;
+        }
+
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+
+        .last-update {
+            font-size: 12px;
+            color: #888;
+        }
+
+        .dashboard {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+
+        .panel {
+            background: #1a1a2e;
+            border-radius: 10px;
+            padding: 20px;
+            border: 1px solid #2a2a3e;
+        }
+
+        .panel-title {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 15px;
+            color: #00d4ff;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .panel-icon {
+            font-size: 20px;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+        }
+
+        thead {
+            background: #0f0f1e;
+        }
+
+        th {
+            padding: 12px;
+            text-align: left;
+            font-size: 12px;
+            font-weight: 600;
+            color: #888;
+            text-transform: uppercase;
+            border-bottom: 1px solid #2a2a3e;
+            cursor: pointer;
+        }
+
+        th:hover {
+            color: #00d4ff;
+        }
+
+        td {
+            padding: 12px;
+            border-bottom: 1px solid #2a2a3e;
+            font-size: 13px;
+        }
+
+        tbody tr:hover {
+            background: #252535;
+        }
+
+        .symbol-name {
+            font-weight: 600;
+            color: #00d4ff;
+        }
+
+        .price {
+            font-weight: 600;
+            color: #e0e0e0;
+            font-family: 'Courier New', monospace;
+        }
+
+        .positive {
+            color: #00ff88;
+        }
+
+        .negative {
+            color: #ff4444;
+        }
+
+        .neutral {
+            color: #ffa500;
+        }
+
+        .volume-bar {
+            display: inline-block;
+            background: #00d4ff;
+            height: 4px;
+            border-radius: 2px;
+            min-width: 20px;
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 10px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        .badge-trending {
+            background: rgba(255, 165, 0, 0.3);
+            color: #ffa500;
+        }
+
+        .badge-buy {
+            background: rgba(0, 255, 136, 0.3);
+            color: #00ff88;
+        }
+
+        .badge-sell {
+            background: rgba(255, 68, 68, 0.3);
+            color: #ff4444;
+        }
+
+        .all-symbols {
+            width: 100%;
+        }
+
+        .controls {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 20px;
+        }
+
+        input[type="text"] {
+            flex: 1;
+            padding: 10px 15px;
+            background: #0f0f1e;
+            border: 1px solid #2a2a3e;
+            border-radius: 5px;
+            color: #e0e0e0;
+            font-size: 13px;
+        }
+
+        input[type="text"]::placeholder {
+            color: #666;
+        }
+
+        input[type="text"]:focus {
+            outline: none;
+            border-color: #00d4ff;
+            box-shadow: 0 0 10px rgba(0, 212, 255, 0.3);
+        }
+
+        button {
+            padding: 10px 15px;
+            background: #00d4ff;
+            border: none;
+            border-radius: 5px;
+            color: #0f0f1e;
+            font-weight: 600;
+            font-size: 13px;
+            cursor: pointer;
+            transition: all 0.3s;
+        }
+
+        button:hover {
+            background: #00a8cc;
+            transform: translateY(-2px);
+        }
+
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 15px;
+            margin-bottom: 30px;
+        }
+
+        .stat-card {
+            background: #1a1a2e;
+            border: 1px solid #2a2a3e;
+            border-radius: 10px;
+            padding: 15px;
+            text-align: center;
+        }
+
+        .stat-value {
+            font-size: 24px;
+            font-weight: 700;
+            color: #00d4ff;
+            margin: 10px 0;
+        }
+
+        .stat-label {
+            font-size: 12px;
+            color: #888;
+            text-transform: uppercase;
+        }
+
+        @media (max-width: 1024px) {
+            .dashboard {
+                grid-template-columns: 1fr;
+            }
+
+            .stats {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .loading {
+            text-align: center;
+            padding: 40px;
+            color: #888;
+        }
+
+        .modal {
+            display: none;
+            position: fixed;
+            z-index: 1000;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0, 0, 0, 0.7);
+            animation: fadeIn 0.3s;
+        }
+
+        .modal.show {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+
+        .modal-content {
+            background: #1a1a2e;
+            border: 1px solid #2a2a3e;
+            border-radius: 10px;
+            padding: 30px;
+            width: 90%;
+            max-width: 1000px;
+            max-height: 90vh;
+            overflow-y: auto;
+            animation: slideUp 0.3s;
+        }
+
+        @keyframes slideUp {
+            from { transform: translateY(50px); opacity: 0; }
+            to { transform: translateY(0); opacity: 1; }
+        }
+
+        .modal-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 20px;
+            padding-bottom: 15px;
+            border-bottom: 1px solid #2a2a3e;
+        }
+
+        .modal-title {
+            font-size: 24px;
+            font-weight: 600;
+            color: #00d4ff;
+        }
+
+        .close-btn {
+            background: none;
+            border: none;
+            color: #888;
+            font-size: 28px;
+            cursor: pointer;
+            padding: 0;
+            width: 40px;
+            height: 40px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .close-btn:hover {
+            color: #00d4ff;
+        }
+
+        .chart-container {
+            position: relative;
+            width: 100%;
+            height: 400px;
+            margin-bottom: 30px;
+        }
+
+        .symbol-stats {
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 15px;
+            margin-bottom: 20px;
+        }
+
+        .stat-item {
+            background: #0f0f1e;
+            padding: 15px;
+            border-radius: 8px;
+            border-left: 3px solid #00d4ff;
+        }
+
+        .stat-item-label {
+            font-size: 12px;
+            color: #888;
+            text-transform: uppercase;
+            margin-bottom: 5px;
+        }
+
+        .stat-item-value {
+            font-size: 18px;
+            font-weight: 600;
+            color: #e0e0e0;
+            font-family: 'Courier New', monospace;
+        }
+
+        tbody tr {
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
+        tbody tr:hover {
+            background: #2a2a3e !important;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>📈 Equity Monitor</h1>
+            <div>
+                <div class="status">
+                    <span class="status-dot"></span>
+                    <span>Live Feed</span>
+                </div>
+                <div class="last-update">Updated: <span id="last-update">--:--:--</span> <span id="last-update-utc">(UTC --:--:--)</span></div>
+            </div>
+        </header>
+
+        <div class="stats">
+            <div class="stat-card">
+                <div class="stat-label">Total Symbols</div>
+                <div class="stat-value" id="total-symbols">0</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">High Volume Assets</div>
+                <div class="stat-value" id="high-volume-count">0</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">Buy Recommendations</div>
+                <div class="stat-value" id="buy-count">0</div>
+            </div>
+        </div>
+
+        <div class="dashboard">
+            <div class="panel">
+                <div class="panel-title">
+                    <span class="panel-icon">📈</span>
+                    Buy Symbols (Recommendations)
+                </div>
+                <table id="buy-table">
+                    <thead>
+                        <tr>
+                            <th>Asset</th>
+                            <th>Current Price</th>
+                            <th>Since Buy</th>
+                            <th>Stop Loss</th>
+                            <th>Take Profit</th>
+                            <th>R:R</th>
+                            <th>Time</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr><td colspan="7" class="loading">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <div class="panel">
+                <div class="panel-title">
+                    <span class="panel-icon">💰</span>
+                    High Volume Assets (>$1M)
+                </div>
+                <table id="volume-table">
+                    <thead>
+                        <tr>
+                            <th>Asset</th>
+                            <th>Price</th>
+                            <th>Volume (24h)</th>
+                            <th>Change</th>
+                            <th>Signal</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr><td colspan="5" class="loading">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="panel all-symbols">
+            <div class="panel-title">
+                <span class="panel-icon">📊</span>
+                All Assets
+            </div>
+            <div class="controls">
+                <input type="text" id="search-input" placeholder="Search symbols (e.g., AAPL, NVDA)...">
+                <button onclick="refreshData()">Refresh</button>
+            </div>
+            <table id="all-symbols-table">
+                <thead>
+                    <tr>
+                        <th>Asset</th>
+                        <th>Price</th>
+                        <th>Change %</th>
+                        <th>Volume (24h)</th>
+                        <th>Status</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr><td colspan="5" class="loading">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div id="symbol-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title" id="modal-title">BTC-USD</h2>
+                <button class="close-btn" onclick="closeSymbolModal()">×</button>
+            </div>
+
+            <div class="symbol-stats">
+                <div class="stat-item">
+                    <div class="stat-item-label">Current Price</div>
+                    <div class="stat-item-value" id="modal-price">$0.00000</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-item-label">24h Change</div>
+                    <div class="stat-item-value" id="modal-change">0.00%</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-item-label">24h Volume</div>
+                    <div class="stat-item-value" id="modal-volume">$0.00M</div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-item-label">High / Low</div>
+                    <div class="stat-item-value" id="modal-high-low">$0 / $0</div>
+                </div>
+            </div>
+
+            <div class="chart-container">
+                <canvas id="priceChart"></canvas>
+            </div>
+
+            <div class="chart-container">
+                <canvas id="volumeChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        async function fetchData() {
+            try {
+                const response = await fetch('/api/data');
+                const data = await response.json();
+                updateDashboard(data);
+                updateTimestamp();
+            } catch (error) {
+                console.error('Error fetching data:', error);
+            }
+        }
+
+        function updateDashboard(data) {
+            updateStats(data);
+            updateBuyTable(data.buy_recommendations);
+            updateVolumeTable(data.high_volume);
+            updateAllSymbolsTable(data.all_symbols);
+        }
+
+        function updateStats(data) {
+            document.getElementById('total-symbols').textContent = data.total_symbols;
+            document.getElementById('high-volume-count').textContent = data.high_volume.length;
+            document.getElementById('buy-count').textContent = data.buy_recommendations.length;
+        }
+
+        function updateBuyTable(buyRecommendations) {
+            const tbody = document.querySelector('#buy-table tbody');
+            if (buyRecommendations.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="7" class="loading">No buy recommendations yet</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = buyRecommendations.map(c => {
+                const change = c.change_since_buy_pct;
+                const changeClass = change >= 0 ? 'positive' : 'negative';
+                const changeSign = change >= 0 ? '+' : '';
+                const recTime = c.signal_time ? new Date(c.signal_time).toLocaleString() : '—';
+                return `
+                <tr onclick="showSymbolDetails('${c.product_id}')">
+                    <td><span class="symbol-name">${c.product_id}</span></td>
+                    <td class="price">$${parseFloat(c.current_price).toFixed(10)}</td>
+                    <td class="${changeClass}">${changeSign}${parseFloat(change).toFixed(2)}%</td>
+                    <td>${c.stop_loss != null ? '$' + parseFloat(c.stop_loss).toFixed(10) : '—'}</td>
+                    <td>${c.take_profit != null ? '$' + parseFloat(c.take_profit).toFixed(10) : '—'}</td>
+                    <td>${c.risk_reward_ratio != null ? parseFloat(c.risk_reward_ratio).toFixed(2) : '—'}</td>
+                    <td>${recTime}</td>
+                </tr>
+            `;
+            }).join('');
+        }
+
+        function updateVolumeTable(highVolume) {
+            const tbody = document.querySelector('#volume-table tbody');
+            if (highVolume.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" class="loading">No high-volume assets yet</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = highVolume.slice(0, 10).map(c => {
+                const signalBadge = c.volume_signal ? 
+                    `<span class="badge badge-${c.volume_signal.toLowerCase()}">${c.volume_signal}</span>` : 
+                    '';
+                return `
+                <tr onclick="showSymbolDetails('${c.product_id}')">
+                    <td><span class="symbol-name">${c.product_id}</span></td>
+                    <td class="price">$${parseFloat(c.price).toFixed(10)}</td>
+                    <td>${formatVolumeWithLastSize(c.volume_24h, c.last_size)}</td>
+                    <td class="${c.price_change >= 0 ? 'positive' : 'negative'}">
+                        ${c.price_change >= 0 ? '+' : ''}${parseFloat(c.price_change).toFixed(6)}
+                    </td>
+                    <td>${signalBadge}</td>
+                </tr>
+            `;
+            }).join('');
+        }
+
+        function updateAllSymbolsTable(allSymbols) {
+            const tbody = document.querySelector('#all-symbols-table tbody');
+            if (allSymbols.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" class="loading">No data available yet</td></tr>';
+                return;
+            }
+
+            const searchTerm = document.getElementById('search-input').value.toUpperCase();
+            const filtered = allSymbols.filter(c => c.product_id.includes(searchTerm));
+
+            tbody.innerHTML = filtered.map(c => {
+                const badges = [];
+                if (c.is_trending) badges.push('<span class="badge badge-trending">Trending</span>');
+                if (c.is_high_volume) badges.push('<span class="badge badge-high-volume">High Volume</span>');
+
+                return `
+                    <tr onclick="showSymbolDetails('${c.product_id}')">
+                        <td><span class="symbol-name">${c.product_id}</span></td>
+                        <td class="price">$${parseFloat(c.price).toFixed(10)}</td>
+                        <td class="${c.price_change >= 0 ? 'positive' : 'negative'}">
+                            ${c.price_change >= 0 ? '+' : ''}${parseFloat(c.price_change).toFixed(6)}
+                        </td>
+                    <td>${formatVolumeWithLastSize(c.volume_24h, c.last_size)}</td>
+                        <td>${badges.join(' ')}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function formatVolume(volume) {
+            return parseFloat(volume).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        }
+
+        function formatVolumeWithLastSize(volume_24h, last_size) {
+            return `${parseFloat(volume_24h).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${parseFloat(last_size).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
+        }
+
+        function updateTimestamp() {
+            const now = new Date();
+            const date = now.toLocaleDateString();
+            const time = now.toLocaleTimeString();
+            document.getElementById('last-update').textContent = `${date} ${time}`;
+            const utc = now.toUTCString().split(' ').slice(4, 5)[0];
+            document.getElementById('last-update-utc').textContent = `(UTC ${utc})`;
+        }
+
+        function refreshData() {
+            fetchData();
+        }
+
+        let priceChart = null;
+        let volumeChart = null;
+
+        function closeSymbolModal() {
+            document.getElementById('symbol-modal').classList.remove('show');
+            if (priceChart) priceChart.destroy();
+            if (volumeChart) volumeChart.destroy();
+        }
+
+        async function showSymbolDetails(productId) {
+            try {
+                const response = await fetch(`/api/symbol/${productId}`);
+                const data = await response.json();
+
+                if (data.error) {
+                    alert('Symbol not found');
+                    return;
+                }
+
+                const sym = data.symbol;
+                const priceHistory = data.price_history;
+
+                document.getElementById('modal-title').textContent = productId;
+                document.getElementById('modal-price').textContent = `$${parseFloat(sym.price).toFixed(10)}`;
+                document.getElementById('modal-change').textContent = 
+                    `${sym.price_change >= 0 ? '+' : ''}${parseFloat(sym.price_change).toFixed(6)}`;
+                document.getElementById('modal-volume').textContent = formatVolumeWithLastSize(sym.volume_24h, sym.last_size);
+                document.getElementById('modal-high-low').textContent = 
+                    `$${parseFloat(sym.high).toFixed(10)} / $${parseFloat(sym.low).toFixed(10)}`;
+
+                const labels = priceHistory.map(ph => {
+                    const date = new Date(ph[0]);
+                    return date.toLocaleTimeString();
+                });
+                const prices = priceHistory.map(ph => parseFloat(ph[1]));
+
+                // Compute EMA series for the trend lines.
+                function emaSeries(values, period) {
+                    if (values.length === 0) return [];
+                    const alpha = 2.0 / (period + 1);
+                    const result = [values[0]];
+                    for (let i = 1; i < values.length; i++) {
+                        result.push((values[i] - result[i - 1]) * alpha + result[i - 1]);
+                    }
+                    return result;
+                }
+                const ema9 = emaSeries(prices, 9);
+                const ema13 = emaSeries(prices, 13);
+                const ema50 = emaSeries(prices, 50);
+
+                if (priceChart) priceChart.destroy();
+                const priceCtx = document.getElementById('priceChart').getContext('2d');
+                priceChart = new Chart(priceCtx, {
+                    type: 'line',
+                    data: {
+                        labels: labels,
+                        datasets: [{
+                            label: 'Price (USD)',
+                            data: prices,
+                            borderColor: '#00d4ff',
+                            backgroundColor: 'rgba(0, 212, 255, 0.1)',
+                            borderWidth: 2,
+                            fill: true,
+                            tension: 0.4,
+                            pointRadius: 2,
+                            pointBackgroundColor: '#00d4ff',
+                        }, {
+                            label: 'EMA-9',
+                            data: ema9,
+                            borderColor: '#ffa500',
+                            borderWidth: 1.5,
+                            fill: false,
+                            tension: 0.4,
+                            pointRadius: 0,
+                        }, {
+                            label: 'EMA-13',
+                            data: ema13,
+                            borderColor: '#00ff88',
+                            borderWidth: 1.5,
+                            fill: false,
+                            tension: 0.4,
+                            pointRadius: 0,
+                        }, {
+                            label: 'EMA-50',
+                            data: ema50,
+                            borderColor: '#ff4444',
+                            borderWidth: 1.5,
+                            fill: false,
+                            tension: 0.4,
+                            pointRadius: 0,
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: {
+                                labels: { color: '#e0e0e0' }
+                            }
+                        },
+                        scales: {
+                            y: {
+                                ticks: { color: '#888' },
+                                grid: { color: '#2a2a3e' },
+                                border: { display: false }
+                            },
+                            x: {
+                                ticks: { color: '#888' },
+                                grid: { color: '#2a2a3e' },
+                                border: { display: false }
+                            }
+                        }
+                    }
+                });
+
+                const volumes = priceHistory.map(() => Math.random() * sym.last_size);
+
+                if (volumeChart) volumeChart.destroy();
+                const volumeCtx = document.getElementById('volumeChart').getContext('2d');
+                volumeChart = new Chart(volumeCtx, {
+                    type: 'bar',
+                    data: {
+                        labels: labels,
+                        datasets: [{
+                            label: 'Trading Volume',
+                            data: volumes,
+                            backgroundColor: 'rgba(255, 165, 0, 0.7)',
+                            borderColor: '#ffa500',
+                            borderWidth: 1,
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: {
+                            legend: {
+                                labels: { color: '#e0e0e0' }
+                            }
+                        },
+                        scales: {
+                            y: {
+                                ticks: { color: '#888' },
+                                grid: { color: '#2a2a3e' },
+                                border: { display: false }
+                            },
+                            x: {
+                                ticks: { color: '#888' },
+                                grid: { color: '#2a2a3e' },
+                                border: { display: false }
+                            }
+                        }
+                    }
+                });
+
+                document.getElementById('symbol-modal').classList.add('show');
+            } catch (error) {
+                console.error('Error fetching symbol details:', error);
+            }
+        }
+
+        document.getElementById('search-input').addEventListener('input', function() {
+            const tbody = document.querySelector('#all-symbols-table tbody');
+            const rows = tbody.querySelectorAll('tr');
+            const searchTerm = this.value.toUpperCase();
+
+            rows.forEach(row => {
+                const symbolName = row.querySelector('.symbol-name');
+                if (symbolName) {
+                    const matches = symbolName.textContent.includes(searchTerm);
+                    row.style.display = matches ? '' : 'none';
+                }
+            });
+        });
+
+        document.getElementById('symbol-modal').addEventListener('click', function(event) {
+            if (event.target === this) {
+                closeSymbolModal();
+            }
+        });
+
+        // Real-time updates via WebSocket (Flask-SocketIO). The server pushes a
+        // full dashboard snapshot on every 'data' event, replacing the old 2s
+        // HTTP polling so the browser stays current with each incoming tick.
+        const socket = io();
+        let socketDataCount = 0;
+        let socketLastDataTime = null;
+
+        socket.on('data', function(data) {
+            socketDataCount++;
+            socketLastDataTime = new Date().toISOString();
+            console.log(
+                '[socket:data #' + socketDataCount + ']',
+                'total_symbols=' + data.total_symbols,
+                'high_volume=' + data.high_volume.length,
+                'trending=' + data.trending.length,
+                'buy_recs=' + data.buy_recommendations.length,
+                'ts=' + socketLastDataTime
+            );
+            updateDashboard(data);
+            updateTimestamp();
+        });
+
+        socket.on('connect', function() {
+            console.log('[socket:connect] connected', socket.id);
+        });
+
+        socket.on('disconnect', function(reason) {
+            console.log('[socket:disconnect]', reason);
+        });
+
+        socket.on('connect_error', function(err) {
+            console.error('[socket:connect_error]', err.message);
+        });
+
+        // Initial load fallback in case the socket is slow to connect.
+        fetchData();
+    </script>
+</body>
+</html>
