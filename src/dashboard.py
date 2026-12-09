@@ -17,6 +17,7 @@ from collections import defaultdict, deque
 from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
+from strategy.trend_tracker import TrendTracker, TrendScore
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
@@ -52,6 +53,9 @@ _storage: Optional[Storage] = None
 
 VOLUME_THRESHOLD = float(os.getenv("VOLUME_THRESHOLD", "1000000.0"))
 PRICE_CHANGE_THRESHOLD = float(os.getenv("FLUCTUATION_THRESHOLD", "0.05"))
+
+# Trend tracker for continuous trend monitoring
+_trend_tracker = TrendTracker()
 
 # Maximum number of points returned to the chart (downsampled) to keep
 # rendering fast even with a full 24h of high-frequency ticks.
@@ -197,8 +201,14 @@ def update_market_data(product_id: str, price: float, volume_24h: float,
                 max_price = max(prices)
                 fluctuation = (max_price - min_price) / min_price if min_price > 0 else 0
                 market_data[product_id]['is_trending'] = fluctuation >= PRICE_CHANGE_THRESHOLD
-            else:
-                market_data[product_id]['is_trending'] = False
+            
+            # Compute continuous trend score for monitoring
+            volumes = [v for _, v in price_history[product_id]] if len(price_history[product_id]) > 0 else []
+            trend_score = _trend_tracker.compute_trend_score(prices, [])
+            market_data[product_id]['trend_score'] = trend_score.score
+            market_data[product_id]['trend_strength'] = trend_score.strength
+            market_data[product_id]['trend_direction'] = trend_score.direction
+            market_data[product_id]['trend_duration'] = trend_score.duration_bars
 
 
 def set_storage(storage: Storage) -> None:
@@ -279,6 +289,49 @@ def get_dashboard_data() -> Dict[str, Any]:
         'all_symbols': sorted(all_symbols, key=lambda x: x['timestamp'], reverse=True),
         'timestamp': datetime.utcnow().isoformat()
     })
+
+
+def get_trend_summary() -> Dict[str, Any]:
+    """Get summary of trend tracking across all symbols.
+    
+    Returns:
+        Dictionary with trend scores, strength distribution, and lifecycle events.
+    """
+    with lock:
+        all_symbols = list(market_data.values())
+    
+    # Aggregate trend statistics
+    bullish_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'bullish')
+    bearish_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'bearish')
+    neutral_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'neutral')
+    
+    strong_trends = [s for s in all_symbols if s.get('trend_strength') == 'strong']
+    moderate_trends = [s for s in all_symbols if s.get('trend_strength') == 'moderate']
+    weak_trends = [s for s in all_symbols if s.get('trend_strength') == 'weak']
+    
+    # Sort by trend score for relevance
+    strong_trends.sort(key=lambda x: abs(x.get('trend_score', 0)), reverse=True)
+    
+    return {
+        'direction_distribution': {
+            'bullish': bullish_count,
+            'bearish': bearish_count,
+            'neutral': neutral_count,
+        },
+        'strength_distribution': {
+            'strong': len(strong_trends),
+            'moderate': len(moderate_trends),
+            'weak': len(weak_trends),
+        },
+        'strong_trends': [s['product_id'] for s in strong_trends[:10]],
+        'total_duration': sum(s.get('trend_duration', 0) for s in all_symbols),
+    }
+
+
+@app.route('/api/trend_summary')
+def trend_summary():
+    """API endpoint for trend summary data."""
+    return jsonify(get_trend_summary())
 
 
 def broadcast_dashboard_data() -> None:

@@ -22,6 +22,7 @@ from enum import Enum
 
 from .indicators import Indicators
 from .risk import RiskManager
+from .trend_tracker import TrendTracker, TrendScore
 
 
 class SignalType(Enum):
@@ -97,6 +98,9 @@ class TradingStrategy:
         self.trend_ema_period = trend_ema_period
         self.min_liquidity_volume_24h = min_liquidity_volume_24h
         self.max_position_pct_of_hourly_volume = max_position_pct_of_hourly_volume
+        
+        # Trend tracker for continuous trend monitoring
+        self.trend_tracker = TrendTracker(ema_period=trend_ema_period or 50)
 
     def _apply_liquidity_filter(self, signal_type: SignalType, reasons: List[str],
                                  price: float, current_volume: float,
@@ -283,6 +287,13 @@ class TradingStrategy:
         signal_type, reasons, trade_plan = self._apply_liquidity_filter(
             signal_type, reasons, price, current_volume, trade_plan
         )
+
+        # Compute continuous trend score for monitoring
+        trend_score = self.trend_tracker.compute_trend_score(prices, volumes)
+        indicators["trend_score"] = trend_score
+        indicators["trend_strength"] = trend_score.strength
+        indicators["trend_direction"] = trend_score.direction
+        indicators["trend_duration"] = trend_score.duration_bars
 
         return Signal(
             product_id=product_id,

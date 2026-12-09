@@ -22,6 +22,7 @@ from enum import Enum
 from .indicators import Indicators
 from .risk import RiskManager
 from .strategy import Signal, SignalType
+from .trend_tracker import TrendTracker, TrendPhase
 
 
 class Stage(Enum):
@@ -61,6 +62,9 @@ class WeinsteinStrategy:
         self.min_history = min_history
         self.reward_risk = reward_risk
         self.stage_confirm_bars = stage_confirm_bars
+        
+        # Trend tracker for lifecycle monitoring
+        self.trend_tracker = TrendTracker(ema_period=trend_ema_period)
 
     def _classify_stage(self, price: float, ema: float, ema_prev: float) -> Stage:
         """Classify the current Weinstein stage.
@@ -154,6 +158,9 @@ class WeinsteinStrategy:
             if signal_type in (SignalType.BUY, SignalType.SELL):
                 trade_plan = self._build_trade_plan(price, base_high, base_low, signal_type)
 
+            # Track trend lifecycle for this bar
+            trend_score = self.trend_tracker.compute_trend_score(prices[:i+1], volumes[:i+1])
+            
             signals.append(Signal(
                 product_id=product_id,
                 type=signal_type,
@@ -161,6 +168,7 @@ class WeinsteinStrategy:
                 timestamp="",
                 reasons=reasons,
                 trade_plan=trade_plan,
+                indicators={"trend_score": trend_score},
             ))
 
         return signals
