@@ -101,6 +101,94 @@ class RiskManager:
             "position_value": position_value,
         }
 
+    def size_from_stop(self, entry_price: float, stop_price: float,
+                       direction: str = "long") -> Dict[str, Any]:
+        """Size a position from a structural stop price.
+
+        Unlike plan_trade, which derives the stop from an ATR multiple, this
+        takes the stop level directly (for example the low of a Weinstein base)
+        and sizes the position so that a stop-out costs exactly the risk budget.
+
+        Args:
+            entry_price: Proposed entry price.
+            stop_price: Structural stop level (base low for a long).
+            direction: 'long' (buy) or 'short' (sell).
+
+        Returns:
+            Dict with position_size, stop_loss, take_profit, risk_amount,
+            risk_per_unit, risk_reward_ratio, max_position_value and
+            position_value. Invalid inputs return position_size 0.0 and an
+            ``error`` key.
+        """
+        risk_amount = self.account_balance * (self.risk_per_trade_pct / 100.0)
+        max_position_value = self.account_balance * (self.max_position_pct / 100.0)
+
+        if entry_price <= 0 or stop_price <= 0:
+            return {
+                "position_size": 0.0,
+                "stop_loss": None,
+                "take_profit": None,
+                "risk_amount": 0.0,
+                "risk_per_unit": 0.0,
+                "risk_reward_ratio": 0.0,
+                "max_position_value": 0.0,
+                "position_value": 0.0,
+                "error": "entry_price and stop_price must be positive",
+            }
+
+        # The stop must sit on the losing side of the entry.
+        if direction == "long" and stop_price >= entry_price:
+            return {
+                "position_size": 0.0,
+                "stop_loss": None,
+                "take_profit": None,
+                "risk_amount": 0.0,
+                "risk_per_unit": 0.0,
+                "risk_reward_ratio": 0.0,
+                "max_position_value": 0.0,
+                "position_value": 0.0,
+                "error": "stop_price must be below entry_price for a long",
+            }
+        if direction != "long" and stop_price <= entry_price:
+            return {
+                "position_size": 0.0,
+                "stop_loss": None,
+                "take_profit": None,
+                "risk_amount": 0.0,
+                "risk_per_unit": 0.0,
+                "risk_reward_ratio": 0.0,
+                "max_position_value": 0.0,
+                "position_value": 0.0,
+                "error": "stop_price must be above entry_price for a short",
+            }
+
+        risk_per_unit = abs(entry_price - stop_price)
+        position_size = risk_amount / risk_per_unit
+        position_value = position_size * entry_price
+
+        # Cap position size by the max allocation rule.
+        if position_value > max_position_value:
+            position_size = max_position_value / entry_price
+            position_value = position_size * entry_price
+
+        # Target distance keeps the configured reward:risk ratio.
+        reward_per_unit = risk_per_unit * (self.atr_target_multiplier / self.atr_stop_multiplier)
+        if direction == "long":
+            take_profit = entry_price + reward_per_unit
+        else:
+            take_profit = entry_price - reward_per_unit
+
+        return {
+            "position_size": position_size,
+            "stop_loss": stop_price,
+            "take_profit": take_profit,
+            "risk_amount": risk_amount,
+            "risk_per_unit": risk_per_unit,
+            "risk_reward_ratio": self.atr_target_multiplier / self.atr_stop_multiplier,
+            "max_position_value": max_position_value,
+            "position_value": position_value,
+        }
+
     def validate_plan(self, plan: Dict[str, Any]) -> bool:
         """Check whether a trade plan is executable.
 

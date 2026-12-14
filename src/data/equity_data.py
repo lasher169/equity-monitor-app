@@ -1,0 +1,262 @@
+"""Daily OHLCV data layer for US and Australian equities.
+
+Fetches daily bars from Yahoo Finance through yfinance and caches them as CSV
+so backtests can be re-run without hitting the network. yfinance (and pandas,
+which it brings along) is imported lazily inside the fetch call, so the
+resampling helpers and the cache-loading path stay importable and testable
+offline.
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+import os
+from datetime import date, datetime
+from typing import Any, List, Optional
+
+try:
+    from strategy.timeframes import resample_daily_to_weekly
+except ImportError:  # pragma: no cover - used when imported from the repo root
+    from src.strategy.timeframes import resample_daily_to_weekly
+
+US_INDEX_SYMBOL = "^GSPC"
+AU_INDEX_SYMBOL = "^AXJO"
+
+DEFAULT_CACHE_DIR = "data_cache"
+
+# Cached CSVs are reused verbatim, including "latest" ranges. Backtests accept
+# this: no staleness check is performed, delete the cache file to refetch.
+CACHE_STALENESS_NOTE = "cache files are reused as-is; no staleness check"
+
+BAR_FIELDS = ("time", "open", "high", "low", "close", "volume")
+
+
+def _sanitize_symbol(symbol: str) -> str:
+    """Convert a ticker into a filesystem-safe cache name fragment.
+
+    Args:
+        symbol: Raw ticker such as "AAPL", "BHP.AX" or "^GSPC".
+
+    Returns:
+        Symbol with every non-alphanumeric character replaced by "_".
+    """
+    return "".join(char if char.isalnum() else "_" for char in symbol)
+
+
+def _cache_path(symbol: str, start: str, end: Optional[str], cache_dir: str) -> str:
+    """Build the CSV cache path for a symbol and date range.
+
+    Args:
+        symbol: Raw ticker.
+        start: Inclusive start date string.
+        end: Exclusive end date string, or None for "latest".
+        cache_dir: Directory holding the cache files.
+
+    Returns:
+        Absolute or relative path to the cache CSV.
+    """
+    filename = f"{_sanitize_symbol(symbol)}_{start}_{end or 'latest'}.csv"
+    return os.path.join(cache_dir, filename)
+
+
+def _to_float(value: Any) -> Optional[float]:
+    """Coerce a value to float, returning None when it is missing or NaN.
+
+    Args:
+        value: Raw cell value from a DataFrame or CSV row.
+
+    Returns:
+        Float value, or None if the value is None, non-numeric or NaN.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(number):
+        return None
+    return number
+
+
+def _bar_time(value: Any) -> datetime:
+    """Normalise a bar index value to a naive datetime at midnight.
+
+    Args:
+        value: Timestamp-like index value (pandas Timestamp, datetime or date).
+
+    Returns:
+        Naive datetime carrying only the calendar date.
+    """
+    if hasattr(value, "to_pydatetime"):
+        value = value.to_pydatetime()
+    if isinstance(value, datetime):
+        return datetime(value.year, value.month, value.day)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    return datetime.fromisoformat(str(value)[:10])
+
+
+def _flatten_columns(frame: Any) -> Any:
+    """Flatten yfinance multi-index columns down to price field names.
+
+    yfinance returns a (price, ticker) or (ticker, price) MultiIndex depending
+    on version and ``group_by``; both collapse to plain field names here.
+
+    Args:
+        frame: Raw DataFrame from yfinance.
+
+    Returns:
+        DataFrame whose columns are plain price field names when a price level
+        could be identified, otherwise the frame unchanged.
+    """
+    columns = frame.columns
+    if getattr(columns, "nlevels", 1) == 1:
+        return frame
+    wanted = {"open", "high", "low", "close", "volume"}
+    for level in range(columns.nlevels):
+        names = [str(name) for name in columns.get_level_values(level)]
+        if wanted.issubset({name.lower() for name in names}):
+            flattened = frame.copy()
+            flattened.columns = names
+            return flattened
+    return frame
+
+
+def _frame_to_bars(frame: Any) -> List[dict]:
+    """Convert a yfinance OHLCV DataFrame into bar dicts.
+
+    Args:
+        frame: Daily OHLCV DataFrame indexed by date.
+
+    Returns:
+        Bar dicts oldest first; rows with a missing close are dropped.
+    """
+    if frame is None or len(frame) == 0:
+        return []
+
+    frame = _flatten_columns(frame)
+    lookup = {str(column).lower(): column for column in frame.columns}
+    if not {"open", "high", "low", "close", "volume"}.issubset(lookup):
+        return []
+
+    bars: List[dict] = []
+    for index, row in frame.iterrows():
+        close = _to_float(row[lookup["close"]])
+        if close is None:
+            continue
+        bars.append({
+            "time": _bar_time(index),
+            "open": _to_float(row[lookup["open"]]) or 0.0,
+            "high": _to_float(row[lookup["high"]]) or 0.0,
+            "low": _to_float(row[lookup["low"]]) or 0.0,
+            "close": close,
+            "volume": _to_float(row[lookup["volume"]]) or 0.0,
+        })
+    return bars
+
+
+def _load_cached_bars(path: str) -> List[dict]:
+    """Load bar dicts from a cache CSV.
+
+    Args:
+        path: Path to a CSV previously written by ``_write_cached_bars``.
+
+    Returns:
+        Bar dicts oldest first, or an empty list if the file has no usable rows.
+    """
+    bars: List[dict] = []
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle):
+            close = _to_float(row.get("close"))
+            if close is None:
+                continue
+            bars.append({
+                "time": datetime.fromisoformat(row["time"]),
+                "open": _to_float(row.get("open")) or 0.0,
+                "high": _to_float(row.get("high")) or 0.0,
+                "low": _to_float(row.get("low")) or 0.0,
+                "close": close,
+                "volume": _to_float(row.get("volume")) or 0.0,
+            })
+    return bars
+
+
+def _write_cached_bars(path: str, bars: List[dict]) -> None:
+    """Write bar dicts to a cache CSV, creating the cache directory if needed.
+
+    Args:
+        path: Destination CSV path.
+        bars: Bar dicts to persist.
+    """
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(BAR_FIELDS))
+        writer.writeheader()
+        for bar in bars:
+            writer.writerow({
+                "time": bar["time"].isoformat(),
+                "open": bar["open"],
+                "high": bar["high"],
+                "low": bar["low"],
+                "close": bar["close"],
+                "volume": bar["volume"],
+            })
+
+
+def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
+                      cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+    """Fetch daily OHLCV bars for a symbol, using the CSV cache when present.
+
+    Args:
+        symbol: Ticker passed straight to yfinance, e.g. "AAPL", "BHP.AX",
+            "^GSPC" or "^AXJO".
+        start: Inclusive start date, e.g. "2010-01-01".
+        end: Exclusive end date, or None to fetch up to the latest session.
+        cache_dir: Directory for the CSV cache (created on first write).
+
+    Returns:
+        Bar dicts oldest first, each with naive midnight ``time`` and float
+        ``open``, ``high``, ``low``, ``close`` and ``volume``.
+    """
+    path = _cache_path(symbol, start, end, cache_dir)
+    if os.path.exists(path):
+        cached = _load_cached_bars(path)
+        if cached:
+            return cached
+
+    import yfinance as yf
+
+    frame = yf.download(
+        symbol,
+        start=start,
+        end=end,
+        interval="1d",
+        auto_adjust=True,
+        actions=False,
+        progress=False,
+    )
+    bars = _frame_to_bars(frame)
+    if bars:
+        _write_cached_bars(path, bars)
+    return bars
+
+
+def fetch_weekly_ohlcv(symbol: str, start: str, end: Optional[str] = None,
+                       cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+    """Fetch daily bars for a symbol and resample them to weekly bars.
+
+    Args:
+        symbol: Ticker passed straight to yfinance.
+        start: Inclusive start date, e.g. "2010-01-01".
+        end: Exclusive end date, or None to fetch up to the latest session.
+        cache_dir: Directory for the CSV cache.
+
+    Returns:
+        Weekly bar dicts oldest first, keyed the same way as daily bars.
+    """
+    daily = fetch_daily_ohlcv(symbol, start, end, cache_dir)
+    return resample_daily_to_weekly(daily)
