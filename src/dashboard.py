@@ -11,11 +11,19 @@ import datetime as _dt
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional
 import threading
+import time
 import json
 from collections import defaultdict, deque
 from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
+from data.equity_data import (
+    AU_INDEX_SYMBOL,
+    US_INDEX_SYMBOL,
+    fetch_daily_ohlcv,
+    fetch_weekly_ohlcv,
+)
+from strategy.weinstein import WeinsteinStrategy
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
@@ -41,10 +49,30 @@ socket_logger.setLevel(logging.INFO)
 socket_logger.propagate = False
 
 market_data: Dict[str, Dict[str, Any]] = {}
-# Price history holds points for the current UTC day (12:00 AM UTC boundary).
-# A large maxlen bounds memory while still covering a full 24h of ticks.
+# Price history holds the daily closes of each watchlist symbol, oldest first.
+# A large maxlen bounds memory while still covering a full cached history.
 price_history: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100000))
+# Latest Weinstein stage of each market index, keyed by index symbol.
+index_stages: Dict[str, Optional[str]] = {}
 lock = threading.Lock()
+
+# Watchlist of equities shown on the dashboard, comma separated in WATCHLIST.
+DEFAULT_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,META,BHP.AX,CBA.AX,CSL.AX"
+
+# How often the background thread re-runs the market data refresh.
+DEFAULT_REFRESH_INTERVAL_SECONDS = 21600
+
+# Guards against starting more than one refresh thread.
+_refresh_thread: Optional[threading.Thread] = None
+_refreshing: bool = False
+
+# Human-readable labels for the Stage enum values carried in signal indicators.
+STAGE_LABELS = {
+    "STAGE_1": "Stage 1",
+    "STAGE_2": "Stage 2",
+    "STAGE_3": "Stage 3",
+    "STAGE_4": "Stage 4",
+}
 
 # Storage for querying buy recommendations from the signals table.
 _storage: Optional[Storage] = None
@@ -111,6 +139,173 @@ def set_storage(storage: Storage) -> None:
     _storage = storage
 
 
+def get_watchlist() -> List[str]:
+    """Read the configured watchlist of equity symbols.
+
+    Returns:
+        Symbols from the comma-separated WATCHLIST env var, in configured
+        order, or DEFAULT_WATCHLIST when the variable is unset or empty.
+    """
+    raw = os.getenv("WATCHLIST") or DEFAULT_WATCHLIST
+    symbols = [symbol.strip() for symbol in raw.split(",") if symbol.strip()]
+    return symbols or [s.strip() for s in DEFAULT_WATCHLIST.split(",")]
+
+
+def _index_symbol_for(symbol: str) -> str:
+    """Pick the market index a symbol belongs to.
+
+    Args:
+        symbol: Equity ticker, e.g. "AAPL" or "BHP.AX".
+
+    Returns:
+        AU_INDEX_SYMBOL for ASX tickers (".AX" suffix), else US_INDEX_SYMBOL.
+    """
+    return AU_INDEX_SYMBOL if symbol.endswith(".AX") else US_INDEX_SYMBOL
+
+
+def _latest_indicators(product_id: str, bars: List[dict],
+                       index_bars: Optional[List[dict]] = None) -> Dict[str, Any]:
+    """Run the Weinstein strategy over a weekly series and take the last read.
+
+    Args:
+        product_id: Ticker being evaluated.
+        bars: Weekly OHLCV bar dicts, oldest first.
+        index_bars: Optional weekly bars for the symbol's market index.
+
+    Returns:
+        The indicators of the last signal that carries a stage, falling back to
+        the last signal's indicators, or an empty dict when there is no signal.
+    """
+    if not bars:
+        return {}
+    signals = WeinsteinStrategy().evaluate_series(product_id, bars, index_bars)
+    if not signals:
+        return {}
+    for signal in reversed(signals):
+        if "stage" in signal.indicators:
+            return signal.indicators
+    return signals[-1].indicators
+
+
+def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
+                        index_weekly: Optional[List[dict]]) -> Dict[str, Any]:
+    """Build the dashboard record for one watchlist symbol.
+
+    Args:
+        symbol: Equity ticker.
+        daily: Daily OHLCV bars, oldest first.
+        weekly: Weekly OHLCV bars, oldest first.
+        index_weekly: Weekly bars of the symbol's market index, or None.
+
+    Returns:
+        Dict with the last close, day change, stage readout and 52-week range.
+    """
+    entry: Dict[str, Any] = {
+        "product_id": symbol,
+        "price": None,
+        "prev_close": None,
+        "change_pct": None,
+        "time": None,
+        "stage": None,
+        "ma30w": None,
+        "ma_slope": None,
+        "mansfield_rs": None,
+        "week52_high": None,
+        "week52_low": None,
+    }
+
+    if daily:
+        last = daily[-1]
+        entry["price"] = last["close"]
+        entry["time"] = last["time"].isoformat()
+        if len(daily) > 1:
+            prev_close = daily[-2]["close"]
+            entry["prev_close"] = prev_close
+            if prev_close:
+                entry["change_pct"] = (last["close"] - prev_close) / prev_close * 100.0
+
+    if weekly:
+        window = weekly[-52:]
+        highs = [bar["high"] for bar in window if bar.get("high")]
+        lows = [bar["low"] for bar in window if bar.get("low")]
+        entry["week52_high"] = max(highs) if highs else None
+        entry["week52_low"] = min(lows) if lows else None
+
+    try:
+        indicators = _latest_indicators(symbol, weekly, index_weekly)
+    except Exception as exc:
+        logger.warning("Stage evaluation failed for %s: %s", symbol, exc)
+        indicators = {}
+
+    entry["stage"] = indicators.get("stage")
+    entry["ma30w"] = indicators.get("ma")
+    entry["ma_slope"] = indicators.get("ma_slope")
+    entry["mansfield_rs"] = indicators.get("mansfield_rs")
+    return entry
+
+
+def refresh_market_data(start: str = "2010-01-01") -> None:
+    """Populate market_data and price_history from the equity data layer.
+
+    Fetches the two market indices once, then daily and weekly bars for every
+    watchlist symbol, storing the last close, day change, Weinstein stage
+    readout and 52-week range. A failure on one symbol is logged and skipped so
+    the rest of the watchlist still refreshes.
+
+    Args:
+        start: Inclusive start date for the fetched history.
+    """
+    global _refreshing
+    with lock:
+        _refreshing = True
+    try:
+        _do_refresh(start)
+    finally:
+        with lock:
+            _refreshing = False
+
+
+def _do_refresh(start: str) -> None:
+    """Fetch all watchlist symbols and store them in market_data."""
+    symbols = get_watchlist()
+    index_symbols = sorted({_index_symbol_for(symbol) for symbol in symbols})
+
+    index_weekly: Dict[str, List[dict]] = {}
+    for index_symbol in index_symbols:
+        try:
+            bars = fetch_weekly_ohlcv(index_symbol, start)
+        except Exception as exc:
+            logger.warning("Failed to fetch index %s: %s", index_symbol, exc)
+            bars = []
+        index_weekly[index_symbol] = bars
+        try:
+            stage = _latest_indicators(index_symbol, bars).get("stage")
+        except Exception as exc:
+            logger.warning("Stage evaluation failed for index %s: %s", index_symbol, exc)
+            stage = None
+        with lock:
+            index_stages[index_symbol] = stage
+
+    for symbol in symbols:
+        try:
+            daily = fetch_daily_ohlcv(symbol, start)
+            weekly = fetch_weekly_ohlcv(symbol, start)
+            entry = _build_symbol_entry(
+                symbol, daily, weekly, index_weekly.get(_index_symbol_for(symbol)) or None
+            )
+        except Exception as exc:
+            logger.warning("Failed to refresh %s: %s", symbol, exc)
+            continue
+
+        with lock:
+            market_data[symbol] = entry
+            history = price_history[symbol]
+            history.clear()
+            history.extend((bar["time"], bar["close"]) for bar in daily)
+
+    logger.info("Market data refreshed for %d symbols", len(market_data))
+
+
 @app.teardown_appcontext
 def _close_db_connection(exc):
     """Close the current request thread's DB connection after each request.
@@ -125,21 +320,20 @@ def _close_db_connection(exc):
 
 def get_dashboard_data() -> Dict[str, Any]:
     """Get formatted data for dashboard display.
-    
+
     Returns:
-        Dictionary with equity data sorted by relevance.
+        Dictionary with the watchlist symbols in configured order, the market
+        stage of each index and the open buy recommendations.
     """
     with lock:
-        all_symbols = list(market_data.values())
-    
-    high_volume = [c for c in all_symbols if c['is_high_volume']]
-    trending = [c for c in all_symbols if c['is_trending']]
-    
-    high_volume.sort(key=lambda x: x['last_size'], reverse=True)
-    trending.sort(key=lambda x: abs(x['price_change_pct']), reverse=True)
+        symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
+                   if symbol in market_data]
+        market_stage_us = index_stages.get(US_INDEX_SYMBOL)
+        market_stage_au = index_stages.get(AU_INDEX_SYMBOL)
+        refreshing = _refreshing
 
     # Buy recommendations from the signals table (open BUY signals).
-    # Enrich each with the current live price so the panel reflects the
+    # Enrich each with the current price so the panel reflects the
     # present state rather than the price at the time the signal fired.
     buy_recommendations: List[Dict[str, Any]] = []
     if _storage is not None:
@@ -148,10 +342,10 @@ def get_dashboard_data() -> Dict[str, Any]:
         except Exception as e:
             print(f"Failed to load buy recommendations: {e}")
 
-    live_by_id = {c['product_id']: c for c in all_symbols}
+    live_by_id = {c['product_id']: c for c in symbols}
     for rec in buy_recommendations:
         live = live_by_id.get(rec['product_id'])
-        if live is not None:
+        if live is not None and live.get('price') is not None:
             rec['current_price'] = live['price']
             entry = rec.get('price')
             if entry:
@@ -172,49 +366,37 @@ def get_dashboard_data() -> Dict[str, Any]:
     )
 
     return _serialize_for_json({
-        'total_symbols': len(all_symbols),
-        'high_volume': high_volume[:20],
-        'trending': trending[:20],
+        'total_symbols': len(symbols),
+        'symbols': symbols,
+        'refreshing': refreshing,
+        'market_stage_us': market_stage_us,
+        'market_stage_au': market_stage_au,
         'buy_recommendations': buy_recommendations,
-        'all_symbols': sorted(all_symbols, key=lambda x: x['timestamp'], reverse=True),
         'timestamp': datetime.utcnow().isoformat()
     })
 
 
 def get_trend_summary() -> Dict[str, Any]:
-    """Get summary of trend tracking across all symbols.
-    
+    """Get the count of watchlist symbols in each Weinstein stage.
+
     Returns:
-        Dictionary with trend scores, strength distribution, and lifecycle events.
+        Dictionary mapping stage labels to the symbols currently in that stage,
+        plus an "Unknown" bucket for symbols without a stage readout.
     """
     with lock:
-        all_symbols = list(market_data.values())
-    
-    # Aggregate trend statistics
-    bullish_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'bullish')
-    bearish_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'bearish')
-    neutral_count = sum(1 for s in all_symbols if s.get('trend_direction') == 'neutral')
-    
-    strong_trends = [s for s in all_symbols if s.get('trend_strength') == 'strong']
-    moderate_trends = [s for s in all_symbols if s.get('trend_strength') == 'moderate']
-    weak_trends = [s for s in all_symbols if s.get('trend_strength') == 'weak']
-    
-    # Sort by trend score for relevance
-    strong_trends.sort(key=lambda x: abs(x.get('trend_score', 0)), reverse=True)
-    
+        symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
+                   if symbol in market_data]
+
+    summary: Dict[str, List[str]] = {label: [] for label in STAGE_LABELS.values()}
+    summary["Unknown"] = []
+    for sym in symbols:
+        label = STAGE_LABELS.get(sym.get('stage'), "Unknown")
+        summary[label].append(sym['product_id'])
+
     return {
-        'direction_distribution': {
-            'bullish': bullish_count,
-            'bearish': bearish_count,
-            'neutral': neutral_count,
-        },
-        'strength_distribution': {
-            'strong': len(strong_trends),
-            'moderate': len(moderate_trends),
-            'weak': len(weak_trends),
-        },
-        'strong_trends': [s['product_id'] for s in strong_trends[:10]],
-        'total_duration': sum(s.get('trend_duration', 0) for s in all_symbols),
+        'stage_counts': {label: len(members) for label, members in summary.items()},
+        'stages': summary,
+        'total_symbols': len(symbols),
     }
 
 
@@ -270,6 +452,37 @@ def get_symbol(product_id):
     })
 
 
+def _refresh_loop(interval_seconds: int) -> None:
+    """Re-run the market data refresh on a fixed interval and push to clients.
+
+    Args:
+        interval_seconds: Seconds to sleep between refreshes.
+    """
+    while True:
+        time.sleep(interval_seconds)
+        try:
+            refresh_market_data()
+            socketio.emit('data', get_dashboard_data())
+            socket_logger.info("scheduled refresh pushed to clients")
+        except Exception as exc:
+            logger.warning("Scheduled market data refresh failed: %s", exc)
+
+
+def _start_refresh_thread() -> None:
+    """Start the background refresh thread once for the process lifetime."""
+    global _refresh_thread
+    if _refresh_thread is not None:
+        return
+    interval = int(os.getenv("REFRESH_INTERVAL_SECONDS",
+                             str(DEFAULT_REFRESH_INTERVAL_SECONDS)))
+    _refresh_thread = threading.Thread(
+        target=_refresh_loop, args=(interval,), daemon=True,
+        name="market-data-refresh",
+    )
+    _refresh_thread.start()
+    logger.info("Market data refresh thread started (every %ds)", interval)
+
+
 def run_dashboard(host: str = None, port: int = None, debug: bool = False,
                   storage: Storage = None):
     """Start the Flask dashboard server.
@@ -284,6 +497,15 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
         set_storage(storage)
     host = host or os.getenv("DASHBOARD_HOST", "0.0.0.0")
     port = port or int(os.getenv("DASHBOARD_PORT", "3001"))
+
+    # Populate the dashboard before serving so the first request already has
+    # prices. A network failure must not stop the server from starting.
+    try:
+        refresh_market_data()
+    except Exception as exc:
+        logger.warning("Initial market data refresh failed: %s", exc)
+    _start_refresh_thread()
+
     socketio.run(app, host=host, port=port, debug=debug, use_reloader=False,
                  allow_unsafe_werkzeug=True)
 

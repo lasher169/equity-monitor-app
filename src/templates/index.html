@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Equity Monitor - Live Dashboard</title>
+    <title>Equity Monitor - Weinstein Stage Analysis</title>
     <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='rocket.ico') }}">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
@@ -68,18 +68,12 @@
             color: #888;
         }
 
-        .dashboard {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 20px;
-            margin-bottom: 30px;
-        }
-
         .panel {
             background: #1a1a2e;
             border-radius: 10px;
             padding: 20px;
             border: 1px solid #2a2a3e;
+            margin-bottom: 20px;
         }
 
         .panel-title {
@@ -94,6 +88,25 @@
 
         .panel-icon {
             font-size: 20px;
+        }
+
+        .market-line {
+            display: flex;
+            gap: 30px;
+            flex-wrap: wrap;
+            font-size: 14px;
+        }
+
+        .market-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .market-label {
+            color: #888;
+            text-transform: uppercase;
+            font-size: 12px;
         }
 
         table {
@@ -113,11 +126,6 @@
             color: #888;
             text-transform: uppercase;
             border-bottom: 1px solid #2a2a3e;
-            cursor: pointer;
-        }
-
-        th:hover {
-            color: #00d4ff;
         }
 
         td {
@@ -126,8 +134,13 @@
             font-size: 13px;
         }
 
+        tbody tr {
+            cursor: pointer;
+            transition: background 0.2s;
+        }
+
         tbody tr:hover {
-            background: #252535;
+            background: #2a2a3e !important;
         }
 
         .symbol-name {
@@ -153,40 +166,19 @@
             color: #ffa500;
         }
 
-        .volume-bar {
-            display: inline-block;
-            background: #00d4ff;
-            height: 4px;
-            border-radius: 2px;
-            min-width: 20px;
-        }
-
-        .badge {
-            display: inline-block;
-            padding: 4px 8px;
-            border-radius: 4px;
-            font-size: 10px;
-            font-weight: 600;
-            text-transform: uppercase;
-        }
-
-        .badge-trending {
-            background: rgba(255, 165, 0, 0.3);
-            color: #ffa500;
-        }
-
-        .badge-buy {
-            background: rgba(0, 255, 136, 0.3);
+        .stage-2 {
             color: #00ff88;
+            font-weight: 600;
         }
 
-        .badge-sell {
-            background: rgba(255, 68, 68, 0.3);
+        .stage-4 {
             color: #ff4444;
+            font-weight: 600;
         }
 
-        .all-symbols {
-            width: 100%;
+        .stage-1,
+        .stage-3 {
+            color: #ffa500;
         }
 
         .controls {
@@ -236,7 +228,7 @@
             display: grid;
             grid-template-columns: repeat(3, 1fr);
             gap: 15px;
-            margin-bottom: 30px;
+            margin-bottom: 20px;
         }
 
         .stat-card {
@@ -261,10 +253,6 @@
         }
 
         @media (max-width: 1024px) {
-            .dashboard {
-                grid-template-columns: 1fr;
-            }
-
             .stats {
                 grid-template-columns: 1fr;
             }
@@ -383,15 +371,6 @@
             color: #e0e0e0;
             font-family: 'Courier New', monospace;
         }
-
-        tbody tr {
-            cursor: pointer;
-            transition: background 0.2s;
-        }
-
-        tbody tr:hover {
-            background: #2a2a3e !important;
-        }
     </style>
 </head>
 <body>
@@ -401,7 +380,7 @@
             <div>
                 <div class="status">
                     <span class="status-dot"></span>
-                    <span>Live Feed</span>
+                    <span>Stage Analysis</span>
                 </div>
                 <div class="last-update">Updated: <span id="last-update">--:--:--</span> <span id="last-update-utc">(UTC --:--:--)</span></div>
             </div>
@@ -413,8 +392,8 @@
                 <div class="stat-value" id="total-symbols">0</div>
             </div>
             <div class="stat-card">
-                <div class="stat-label">High Volume Assets</div>
-                <div class="stat-value" id="high-volume-count">0</div>
+                <div class="stat-label">Stage 2 (Advancing)</div>
+                <div class="stat-value" id="stage2-count">0</div>
             </div>
             <div class="stat-card">
                 <div class="stat-label">Buy Recommendations</div>
@@ -422,73 +401,70 @@
             </div>
         </div>
 
-        <div class="dashboard">
-            <div class="panel">
-                <div class="panel-title">
-                    <span class="panel-icon">📈</span>
-                    Buy Symbols (Recommendations)
-                </div>
-                <table id="buy-table">
-                    <thead>
-                        <tr>
-                            <th>Asset</th>
-                            <th>Current Price</th>
-                            <th>Since Buy</th>
-                            <th>Stop Loss</th>
-                            <th>Take Profit</th>
-                            <th>R:R</th>
-                            <th>Time</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr><td colspan="7" class="loading">Loading...</td></tr>
-                    </tbody>
-                </table>
+        <div class="panel">
+            <div class="panel-title">
+                <span class="panel-icon">🌎</span>
+                Market
             </div>
-
-            <div class="panel">
-                <div class="panel-title">
-                    <span class="panel-icon">💰</span>
-                    High Volume Assets (>$1M)
+            <div class="market-line">
+                <div class="market-item">
+                    <span class="market-label">US market stage</span>
+                    <span id="market-stage-us">—</span>
                 </div>
-                <table id="volume-table">
-                    <thead>
-                        <tr>
-                            <th>Asset</th>
-                            <th>Price</th>
-                            <th>Volume (24h)</th>
-                            <th>Change</th>
-                            <th>Signal</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr><td colspan="5" class="loading">Loading...</td></tr>
-                    </tbody>
-                </table>
+                <div class="market-item">
+                    <span class="market-label">AU market stage</span>
+                    <span id="market-stage-au">—</span>
+                </div>
             </div>
         </div>
 
-        <div class="panel all-symbols">
+        <div class="panel">
             <div class="panel-title">
                 <span class="panel-icon">📊</span>
-                All Assets
+                Watchlist
             </div>
             <div class="controls">
-                <input type="text" id="search-input" placeholder="Search symbols (e.g., AAPL, NVDA)...">
+                <input type="text" id="search-input" placeholder="Search symbols (e.g., AAPL, BHP.AX)...">
                 <button onclick="refreshData()">Refresh</button>
             </div>
-            <table id="all-symbols-table">
+            <table id="watchlist-table">
                 <thead>
                     <tr>
-                        <th>Asset</th>
-                        <th>Price</th>
+                        <th>Symbol</th>
+                        <th>Last</th>
                         <th>Change %</th>
-                        <th>Volume (24h)</th>
-                        <th>Status</th>
+                        <th>Stage</th>
+                        <th>30W MA</th>
+                        <th>MA slope</th>
+                        <th>Mansfield RS</th>
+                        <th>52w high / low</th>
                     </tr>
                 </thead>
                 <tbody>
-                    <tr><td colspan="5" class="loading">Loading...</td></tr>
+                    <tr><td colspan="8" class="loading">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="panel">
+            <div class="panel-title">
+                <span class="panel-icon">📈</span>
+                Buy Symbols (Recommendations)
+            </div>
+            <table id="buy-table">
+                <thead>
+                    <tr>
+                        <th>Asset</th>
+                        <th>Current Price</th>
+                        <th>Since Buy</th>
+                        <th>Stop Loss</th>
+                        <th>Take Profit</th>
+                        <th>R:R</th>
+                        <th>Time</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr><td colspan="7" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -497,40 +473,63 @@
     <div id="symbol-modal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
-                <h2 class="modal-title" id="modal-title">BTC-USD</h2>
+                <h2 class="modal-title" id="modal-title">AAPL</h2>
                 <button class="close-btn" onclick="closeSymbolModal()">×</button>
             </div>
 
             <div class="symbol-stats">
                 <div class="stat-item">
-                    <div class="stat-item-label">Current Price</div>
-                    <div class="stat-item-value" id="modal-price">$0.00000</div>
+                    <div class="stat-item-label">Last Close</div>
+                    <div class="stat-item-value" id="modal-price">—</div>
                 </div>
                 <div class="stat-item">
-                    <div class="stat-item-label">24h Change</div>
-                    <div class="stat-item-value" id="modal-change">0.00%</div>
+                    <div class="stat-item-label">Change</div>
+                    <div class="stat-item-value" id="modal-change">—</div>
                 </div>
                 <div class="stat-item">
-                    <div class="stat-item-label">24h Volume</div>
-                    <div class="stat-item-value" id="modal-volume">$0.00M</div>
+                    <div class="stat-item-label">Stage</div>
+                    <div class="stat-item-value" id="modal-stage">—</div>
                 </div>
                 <div class="stat-item">
-                    <div class="stat-item-label">High / Low</div>
-                    <div class="stat-item-value" id="modal-high-low">$0 / $0</div>
+                    <div class="stat-item-label">52w High / Low</div>
+                    <div class="stat-item-value" id="modal-high-low">—</div>
                 </div>
             </div>
 
             <div class="chart-container">
                 <canvas id="priceChart"></canvas>
             </div>
-
-            <div class="chart-container">
-                <canvas id="volumeChart"></canvas>
-            </div>
         </div>
     </div>
 
     <script>
+        const STAGE_LABELS = {
+            STAGE_1: 'Stage 1 (Base)',
+            STAGE_2: 'Stage 2 (Advancing)',
+            STAGE_3: 'Stage 3 (Top)',
+            STAGE_4: 'Stage 4 (Declining)',
+        };
+
+        function stageLabel(stage) {
+            return STAGE_LABELS[stage] || '—';
+        }
+
+        function stageClass(stage) {
+            if (stage === 'STAGE_2') return 'stage-2';
+            if (stage === 'STAGE_4') return 'stage-4';
+            if (stage === 'STAGE_1') return 'stage-1';
+            if (stage === 'STAGE_3') return 'stage-3';
+            return 'neutral';
+        }
+
+        function fmtPrice(value) {
+            return value == null ? '—' : parseFloat(value).toFixed(2);
+        }
+
+        function fmtNumber(value, digits) {
+            return value == null ? '—' : parseFloat(value).toFixed(digits);
+        }
+
         async function fetchData() {
             try {
                 const response = await fetch('/api/data');
@@ -543,16 +542,91 @@
         }
 
         function updateDashboard(data) {
+            updateStatusBanner(data);
             updateStats(data);
-            updateBuyTable(data.buy_recommendations);
-            updateVolumeTable(data.high_volume);
-            updateAllSymbolsTable(data.all_symbols);
+            updateMarket(data);
+            updateWatchlist(data.symbols || [], data.refreshing);
+            updateBuyTable(data.buy_recommendations || []);
+        }
+
+        function updateStatusBanner(data) {
+            let el = document.getElementById('status-banner');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'status-banner';
+                el.style.cssText = 'padding:10px 16px;margin:10px 0;border-radius:6px;text-align:center;font-weight:600;';
+                const first = document.querySelector('.container') || document.body;
+                first.insertBefore(el, first.firstChild);
+            }
+            const symbols = data.symbols || [];
+            if (data.refreshing || (data.total_symbols === 0 && symbols.length === 0 && !data.timestamp)) {
+                el.textContent = 'Downloading market data… this can take a minute on first load.';
+                el.style.background = '#2b3a55';
+                el.style.color = '#9ecbff';
+                el.style.display = 'block';
+            } else if (symbols.length === 0) {
+                el.textContent = 'Data downloaded — no watchlist symbols available. Check logs.';
+                el.style.background = '#4a2b2b';
+                el.style.color = '#ff9e9e';
+                el.style.display = 'block';
+            } else if (!symbols.some(s => s.stage === 'STAGE_2')) {
+                el.textContent = 'Data loaded — no Stage 2 (advancing) trends detected on the watchlist right now.';
+                el.style.background = '#3a3a2b';
+                el.style.color = '#e8d98a';
+                el.style.display = 'block';
+            } else {
+                el.style.display = 'none';
+            }
         }
 
         function updateStats(data) {
+            const symbols = data.symbols || [];
             document.getElementById('total-symbols').textContent = data.total_symbols;
-            document.getElementById('high-volume-count').textContent = data.high_volume.length;
+            document.getElementById('stage2-count').textContent =
+                symbols.filter(s => s.stage === 'STAGE_2').length;
             document.getElementById('buy-count').textContent = data.buy_recommendations.length;
+        }
+
+        function updateMarket(data) {
+            const us = document.getElementById('market-stage-us');
+            const au = document.getElementById('market-stage-au');
+            us.textContent = stageLabel(data.market_stage_us);
+            us.className = stageClass(data.market_stage_us);
+            au.textContent = stageLabel(data.market_stage_au);
+            au.className = stageClass(data.market_stage_au);
+        }
+
+        function updateWatchlist(symbols, refreshing) {
+            const tbody = document.querySelector('#watchlist-table tbody');
+            if (symbols.length === 0) {
+                const msg = refreshing
+                    ? 'Downloading market data…'
+                    : 'Data downloaded — no trends detected on the watchlist right now.';
+                tbody.innerHTML = `<tr><td colspan="8" class="loading">${msg}</td></tr>`;
+                return;
+            }
+
+            tbody.innerHTML = symbols.map(c => {
+                const change = c.change_pct;
+                const changeClass = change == null ? 'neutral' : (change >= 0 ? 'positive' : 'negative');
+                const changeSign = change != null && change >= 0 ? '+' : '';
+                const slope = c.ma_slope == null ? '—' : `${(c.ma_slope * 100).toFixed(2)}%`;
+                const range = (c.week52_high == null || c.week52_low == null)
+                    ? '—'
+                    : `${fmtPrice(c.week52_high)} / ${fmtPrice(c.week52_low)}`;
+                return `
+                    <tr onclick="showSymbolDetails('${c.product_id}')">
+                        <td><span class="symbol-name">${c.product_id}</span></td>
+                        <td class="price">${fmtPrice(c.price)}</td>
+                        <td class="${changeClass}">${change == null ? '—' : changeSign + parseFloat(change).toFixed(2) + '%'}</td>
+                        <td class="${stageClass(c.stage)}">${stageLabel(c.stage)}</td>
+                        <td>${fmtPrice(c.ma30w)}</td>
+                        <td>${slope}</td>
+                        <td>${fmtNumber(c.mansfield_rs, 2)}</td>
+                        <td>${range}</td>
+                    </tr>
+                `;
+            }).join('');
         }
 
         function updateBuyTable(buyRecommendations) {
@@ -570,77 +644,15 @@
                 return `
                 <tr onclick="showSymbolDetails('${c.product_id}')">
                     <td><span class="symbol-name">${c.product_id}</span></td>
-                    <td class="price">$${parseFloat(c.current_price).toFixed(10)}</td>
+                    <td class="price">$${fmtPrice(c.current_price)}</td>
                     <td class="${changeClass}">${changeSign}${parseFloat(change).toFixed(2)}%</td>
-                    <td>${c.stop_loss != null ? '$' + parseFloat(c.stop_loss).toFixed(10) : '—'}</td>
-                    <td>${c.take_profit != null ? '$' + parseFloat(c.take_profit).toFixed(10) : '—'}</td>
+                    <td>${c.stop_loss != null ? '$' + fmtPrice(c.stop_loss) : '—'}</td>
+                    <td>${c.take_profit != null ? '$' + fmtPrice(c.take_profit) : '—'}</td>
                     <td>${c.risk_reward_ratio != null ? parseFloat(c.risk_reward_ratio).toFixed(2) : '—'}</td>
                     <td>${recTime}</td>
                 </tr>
             `;
             }).join('');
-        }
-
-        function updateVolumeTable(highVolume) {
-            const tbody = document.querySelector('#volume-table tbody');
-            if (highVolume.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" class="loading">No high-volume assets yet</td></tr>';
-                return;
-            }
-
-            tbody.innerHTML = highVolume.slice(0, 10).map(c => {
-                const signalBadge = c.volume_signal ? 
-                    `<span class="badge badge-${c.volume_signal.toLowerCase()}">${c.volume_signal}</span>` : 
-                    '';
-                return `
-                <tr onclick="showSymbolDetails('${c.product_id}')">
-                    <td><span class="symbol-name">${c.product_id}</span></td>
-                    <td class="price">$${parseFloat(c.price).toFixed(10)}</td>
-                    <td>${formatVolumeWithLastSize(c.volume_24h, c.last_size)}</td>
-                    <td class="${c.price_change >= 0 ? 'positive' : 'negative'}">
-                        ${c.price_change >= 0 ? '+' : ''}${parseFloat(c.price_change).toFixed(6)}
-                    </td>
-                    <td>${signalBadge}</td>
-                </tr>
-            `;
-            }).join('');
-        }
-
-        function updateAllSymbolsTable(allSymbols) {
-            const tbody = document.querySelector('#all-symbols-table tbody');
-            if (allSymbols.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="5" class="loading">No data available yet</td></tr>';
-                return;
-            }
-
-            const searchTerm = document.getElementById('search-input').value.toUpperCase();
-            const filtered = allSymbols.filter(c => c.product_id.includes(searchTerm));
-
-            tbody.innerHTML = filtered.map(c => {
-                const badges = [];
-                if (c.is_trending) badges.push('<span class="badge badge-trending">Trending</span>');
-                if (c.is_high_volume) badges.push('<span class="badge badge-high-volume">High Volume</span>');
-
-                return `
-                    <tr onclick="showSymbolDetails('${c.product_id}')">
-                        <td><span class="symbol-name">${c.product_id}</span></td>
-                        <td class="price">$${parseFloat(c.price).toFixed(10)}</td>
-                        <td class="${c.price_change >= 0 ? 'positive' : 'negative'}">
-                            ${c.price_change >= 0 ? '+' : ''}${parseFloat(c.price_change).toFixed(6)}
-                        </td>
-                    <td>${formatVolumeWithLastSize(c.volume_24h, c.last_size)}</td>
-                        <td>${badges.join(' ')}</td>
-                    </tr>
-                `;
-            }).join('');
-        }
-
-        function formatVolume(volume) {
-            return parseFloat(volume).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        }
-
-        function formatVolumeWithLastSize(volume_24h, last_size) {
-            return `${parseFloat(volume_24h).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} | ${parseFloat(last_size).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 8 })}`;
         }
 
         function updateTimestamp() {
@@ -657,12 +669,10 @@
         }
 
         let priceChart = null;
-        let volumeChart = null;
 
         function closeSymbolModal() {
             document.getElementById('symbol-modal').classList.remove('show');
             if (priceChart) priceChart.destroy();
-            if (volumeChart) volumeChart.destroy();
         }
 
         async function showSymbolDetails(productId) {
@@ -679,32 +689,21 @@
                 const priceHistory = data.price_history;
 
                 document.getElementById('modal-title').textContent = productId;
-                document.getElementById('modal-price').textContent = `$${parseFloat(sym.price).toFixed(10)}`;
-                document.getElementById('modal-change').textContent = 
-                    `${sym.price_change >= 0 ? '+' : ''}${parseFloat(sym.price_change).toFixed(6)}`;
-                document.getElementById('modal-volume').textContent = formatVolumeWithLastSize(sym.volume_24h, sym.last_size);
-                document.getElementById('modal-high-low').textContent = 
-                    `$${parseFloat(sym.high).toFixed(10)} / $${parseFloat(sym.low).toFixed(10)}`;
+                document.getElementById('modal-price').textContent = fmtPrice(sym.price);
+                const change = sym.change_pct;
+                const changeEl = document.getElementById('modal-change');
+                changeEl.textContent = change == null
+                    ? '—'
+                    : `${change >= 0 ? '+' : ''}${parseFloat(change).toFixed(2)}%`;
+                changeEl.className = 'stat-item-value ' + (change == null ? 'neutral' : (change >= 0 ? 'positive' : 'negative'));
+                const stageEl = document.getElementById('modal-stage');
+                stageEl.textContent = stageLabel(sym.stage);
+                stageEl.className = 'stat-item-value ' + stageClass(sym.stage);
+                document.getElementById('modal-high-low').textContent =
+                    `${fmtPrice(sym.week52_high)} / ${fmtPrice(sym.week52_low)}`;
 
-                const labels = priceHistory.map(ph => {
-                    const date = new Date(ph[0]);
-                    return date.toLocaleTimeString();
-                });
+                const labels = priceHistory.map(ph => ph[0].slice(0, 10));
                 const prices = priceHistory.map(ph => parseFloat(ph[1]));
-
-                // Compute EMA series for the trend lines.
-                function emaSeries(values, period) {
-                    if (values.length === 0) return [];
-                    const alpha = 2.0 / (period + 1);
-                    const result = [values[0]];
-                    for (let i = 1; i < values.length; i++) {
-                        result.push((values[i] - result[i - 1]) * alpha + result[i - 1]);
-                    }
-                    return result;
-                }
-                const ema9 = emaSeries(prices, 9);
-                const ema13 = emaSeries(prices, 13);
-                const ema50 = emaSeries(prices, 50);
 
                 if (priceChart) priceChart.destroy();
                 const priceCtx = document.getElementById('priceChart').getContext('2d');
@@ -713,78 +712,14 @@
                     data: {
                         labels: labels,
                         datasets: [{
-                            label: 'Price (USD)',
+                            label: 'Daily close',
                             data: prices,
                             borderColor: '#00d4ff',
                             backgroundColor: 'rgba(0, 212, 255, 0.1)',
                             borderWidth: 2,
                             fill: true,
-                            tension: 0.4,
-                            pointRadius: 2,
-                            pointBackgroundColor: '#00d4ff',
-                        }, {
-                            label: 'EMA-9',
-                            data: ema9,
-                            borderColor: '#ffa500',
-                            borderWidth: 1.5,
-                            fill: false,
-                            tension: 0.4,
+                            tension: 0.2,
                             pointRadius: 0,
-                        }, {
-                            label: 'EMA-13',
-                            data: ema13,
-                            borderColor: '#00ff88',
-                            borderWidth: 1.5,
-                            fill: false,
-                            tension: 0.4,
-                            pointRadius: 0,
-                        }, {
-                            label: 'EMA-50',
-                            data: ema50,
-                            borderColor: '#ff4444',
-                            borderWidth: 1.5,
-                            fill: false,
-                            tension: 0.4,
-                            pointRadius: 0,
-                        }]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                            legend: {
-                                labels: { color: '#e0e0e0' }
-                            }
-                        },
-                        scales: {
-                            y: {
-                                ticks: { color: '#888' },
-                                grid: { color: '#2a2a3e' },
-                                border: { display: false }
-                            },
-                            x: {
-                                ticks: { color: '#888' },
-                                grid: { color: '#2a2a3e' },
-                                border: { display: false }
-                            }
-                        }
-                    }
-                });
-
-                const volumes = priceHistory.map(() => Math.random() * sym.last_size);
-
-                if (volumeChart) volumeChart.destroy();
-                const volumeCtx = document.getElementById('volumeChart').getContext('2d');
-                volumeChart = new Chart(volumeCtx, {
-                    type: 'bar',
-                    data: {
-                        labels: labels,
-                        datasets: [{
-                            label: 'Trading Volume',
-                            data: volumes,
-                            backgroundColor: 'rgba(255, 165, 0, 0.7)',
-                            borderColor: '#ffa500',
-                            borderWidth: 1,
                         }]
                     },
                     options: {
@@ -817,14 +752,14 @@
         }
 
         document.getElementById('search-input').addEventListener('input', function() {
-            const tbody = document.querySelector('#all-symbols-table tbody');
+            const tbody = document.querySelector('#watchlist-table tbody');
             const rows = tbody.querySelectorAll('tr');
             const searchTerm = this.value.toUpperCase();
 
             rows.forEach(row => {
                 const symbolName = row.querySelector('.symbol-name');
                 if (symbolName) {
-                    const matches = symbolName.textContent.includes(searchTerm);
+                    const matches = symbolName.textContent.toUpperCase().includes(searchTerm);
                     row.style.display = matches ? '' : 'none';
                 }
             });
@@ -837,22 +772,18 @@
         });
 
         // Real-time updates via WebSocket (Flask-SocketIO). The server pushes a
-        // full dashboard snapshot on every 'data' event, replacing the old 2s
-        // HTTP polling so the browser stays current with each incoming tick.
+        // full dashboard snapshot on every 'data' event, which re-renders the
+        // page; the HTTP fetch below is the fallback when the socket is slow.
         const socket = io();
         let socketDataCount = 0;
-        let socketLastDataTime = null;
 
         socket.on('data', function(data) {
             socketDataCount++;
-            socketLastDataTime = new Date().toISOString();
             console.log(
                 '[socket:data #' + socketDataCount + ']',
                 'total_symbols=' + data.total_symbols,
-                'high_volume=' + data.high_volume.length,
-                'trending=' + data.trending.length,
                 'buy_recs=' + data.buy_recommendations.length,
-                'ts=' + socketLastDataTime
+                'ts=' + new Date().toISOString()
             );
             updateDashboard(data);
             updateTimestamp();
