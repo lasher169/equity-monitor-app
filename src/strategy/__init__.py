@@ -2,7 +2,7 @@
 
 from .indicators import Indicators
 from .risk import RiskManager
-from .strategy import Signal, SignalType, TradingStrategy
+from .strategy import Signal, SignalType
 from .weinstein import WeinsteinStrategy
 from .backtester import Backtester
 
@@ -11,7 +11,6 @@ __all__ = [
     "RiskManager",
     "Signal",
     "SignalType",
-    "TradingStrategy",
     "WeinsteinStrategy",
     "Backtester",
 ]

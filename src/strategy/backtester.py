@@ -70,9 +70,8 @@ class Backtester:
         """Initialize the backtester.
 
         Args:
-            strategy: A strategy instance to evaluate. Strategies exposing
-                ``accepts_bars = True`` are called with bar dicts, all others
-                with the legacy closes/volumes signature.
+            strategy: A strategy instance to evaluate. It must expose a
+                bar-based ``evaluate_series(product_id, bars, index_bars)``.
             initial_equity: Starting account balance (default 10000).
             commission_pct: Commission per side as % of notional, charged on
                 both entry and exit (default 0.1).
@@ -334,79 +333,32 @@ class Backtester:
             trades=trades,
         )
 
-    def run(self, product_id: str, prices: List[float], volumes: List[float],
-            historical_avg_volume: float) -> BacktestResult:
-        """Run a backtest over a closes-only series.
-
-        Kept for the legacy momentum strategy. The closes are wrapped into
-        synthetic bars (open = high = low = close) and delegated to
-        ``run_bars``, so the execution model is identical.
-
-        Args:
-            product_id: The product identifier.
-            prices: Price series (oldest first).
-            volumes: Volume series aligned with prices.
-            historical_avg_volume: Accepted for backward compatibility;
-                ``run_bars`` derives the average from the volume series.
-
-        Returns:
-            BacktestResult with trade log and summary stats.
-        """
-        bars: List[dict] = []
-        for i, price in enumerate(prices):
-            volume = float(volumes[i]) if i < len(volumes) else 0.0
-            bars.append({
-                "time": None,
-                "open": float(price),
-                "high": float(price),
-                "low": float(price),
-                "close": float(price),
-                "volume": volume,
-            })
-        return self.run_bars(product_id, bars)
-
-    def sweep(self, product_id: str, prices: List[Any], volumes: List[float],
-              historical_avg_volume: float, param_grid: List[Dict[str, Any]],
-              cooldown_bars: int = 0,
-              strategy_factory: Optional[Callable[[Dict[str, Any]], Any]] = None
-              ) -> List[Dict[str, Any]]:
+    def sweep(self, product_id: str, bars: List[dict],
+              param_grid: List[Dict[str, Any]],
+              strategy_factory: Callable[[Dict[str, Any]], Any],
+              cooldown_bars: int = 0) -> List[Dict[str, Any]]:
         """Run backtests over a grid of strategy parameter sets.
 
         Args:
-            product_id: The product identifier.
-            prices: Either bar dicts (oldest first) or a closes-only series.
-            volumes: Volume series aligned with prices; ignored for bar input.
-            historical_avg_volume: Historical average volume for RVOL; ignored
-                for bar input.
+            product_id: The equity ticker.
+            bars: OHLCV bar dicts, oldest first.
             param_grid: List of dicts, each with kwargs for the strategy.
-            cooldown_bars: Minimum bars between trades (reduces overtrading).
             strategy_factory: Callable building a strategy from one param dict.
-                Defaults to TradingStrategy bound to this backtester's risk
-                manager.
+            cooldown_bars: Minimum bars between trades (reduces overtrading).
 
         Returns:
             List of result dicts (params + BacktestResult summary), sorted by
             total_return_pct descending.
         """
-        from .strategy import TradingStrategy
-
-        is_bars = bool(prices) and isinstance(prices[0], dict)
-
         results: List[Dict[str, Any]] = []
         for params in param_grid:
-            if strategy_factory is not None:
-                strategy = strategy_factory(params)
-            else:
-                strategy = TradingStrategy(risk_manager=self.strategy.risk_manager, **params)
+            strategy = strategy_factory(params)
             backtester = Backtester(strategy, initial_equity=self.initial_equity,
                                     commission_pct=self.commission_pct,
                                     cooldown_bars=cooldown_bars,
                                     slippage_bps=self.slippage_bps,
                                     short_enabled=self.short_enabled)
-            if is_bars:
-                result = backtester.run_bars(product_id, prices)
-            else:
-                result = backtester.run(product_id, prices, volumes, historical_avg_volume)
+            result = backtester.run_bars(product_id, bars)
             results.append({
                 "params": params,
                 "cooldown_bars": cooldown_bars,
@@ -422,25 +374,18 @@ class Backtester:
 
     def _evaluate(self, product_id: str, bars: List[dict],
                   index_bars: Optional[List[dict]]) -> List[Any]:
-        """Dispatch to the strategy's bar-based or legacy series evaluator.
+        """Evaluate the bar series with the strategy.
 
         Args:
-            product_id: The product identifier.
+            product_id: The equity ticker.
             bars: OHLCV bar dicts, oldest first.
-            index_bars: Optional index bars for bar-based strategies.
+            index_bars: Optional index bars for strategies that need a market
+                filter.
 
         Returns:
             One Signal per bar (or fewer, which the caller treats as HOLD).
         """
-        if getattr(self.strategy, "accepts_bars", False):
-            return self.strategy.evaluate_series(product_id, bars, index_bars)
-
-        closes = [float(bar["close"]) for bar in bars]
-        volumes = [float(bar["volume"]) for bar in bars]
-        historical_avg_volume = (sum(volumes) / len(volumes)) if volumes else 0.0
-        return self.strategy.evaluate_series(
-            product_id, closes, volumes, historical_avg_volume
-        )
+        return self.strategy.evaluate_series(product_id, bars, index_bars)
 
     def _pending_kind(self, signal, position: float) -> Optional[str]:
         """Classify a signal as a pending exit, a pending entry, or nothing.

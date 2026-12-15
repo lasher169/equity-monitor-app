@@ -1,7 +1,6 @@
 """Live dashboard server for equity price monitoring with real-time updates."""
 
 import os
-import time
 import logging
 from decimal import Decimal
 from pathlib import Path
@@ -17,7 +16,6 @@ from collections import defaultdict, deque
 from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
-from strategy.trend_tracker import TrendTracker, TrendScore
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
@@ -51,33 +49,9 @@ lock = threading.Lock()
 # Storage for querying buy recommendations from the signals table.
 _storage: Optional[Storage] = None
 
-VOLUME_THRESHOLD = float(os.getenv("VOLUME_THRESHOLD", "1000000.0"))
-PRICE_CHANGE_THRESHOLD = float(os.getenv("FLUCTUATION_THRESHOLD", "0.05"))
-
-# Trend tracker for continuous trend monitoring
-_trend_tracker = TrendTracker()
-
 # Maximum number of points returned to the chart (downsampled) to keep
 # rendering fast even with a full 24h of high-frequency ticks.
 MAX_CHART_POINTS = 1000
-
-# Minimum time between WebSocket broadcasts to the browser. Ticks arrive far
-# more frequently than the UI can meaningfully re-render, so we throttle the
-# push to avoid flooding the socket with near-identical snapshots.
-BROADCAST_INTERVAL_SECONDS = float(os.getenv("BROADCAST_INTERVAL_SECONDS", "1.0"))
-_last_broadcast = 0.0
-
-
-def _utc_day_start(timestamp: datetime) -> datetime:
-    """Return the 12:00 AM UTC boundary for the given timestamp.
-
-    Args:
-        timestamp: The timestamp to compute the day start for.
-
-    Returns:
-        A datetime representing 12:00 AM UTC on the same UTC day.
-    """
-    return timestamp.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _serialize_for_json(obj: Any) -> Any:
@@ -125,90 +99,6 @@ def _downsample(points: List[Any], max_points: int) -> List[Any]:
     sampled = [points[int(i * step)] for i in range(max_points - 1)]
     sampled.append(points[-1])
     return sampled
-
-
-def update_market_data(product_id: str, price: float, volume_24h: float,
-                       last_size: float, best_bid: float, best_ask: float) -> None:
-    """Update equity data with new price information.
-    
-    Args:
-        product_id: The equity symbol identifier.
-        price: Current price.
-        volume_24h: 24-hour trading volume.
-        best_bid: Best bid price.
-        best_ask: Best ask price.
-    """
-    with lock:
-        timestamp = datetime.utcnow()
-        day_start = _utc_day_start(timestamp)
-
-        # Restart the graph at 12:00 AM UTC: if the stored history belongs to a
-        # previous UTC day, clear it so the new day starts fresh.
-        hist = price_history[product_id]
-        if hist and _utc_day_start(hist[0][0]) < day_start:
-            hist.clear()
-
-        if product_id not in market_data:
-            market_data[product_id] = {
-                'product_id': product_id,
-                'price': price,
-                'volume_24h': volume_24h,
-                'last_size': last_size,
-                'best_bid': best_bid,
-                'best_ask': best_ask,
-                'timestamp': timestamp.isoformat(),
-                'high': price,
-                'low': price,
-                'price_change_pct': 0.0,
-                'price_change': 0.0,
-                'is_trending': False,
-                'is_high_volume': volume_24h >= VOLUME_THRESHOLD,
-                'volume_signal': None,
-            }
-            price_history[product_id].append((timestamp, price))
-        else:
-            old_price = market_data[product_id]['price']
-            price_change = (price - old_price) / old_price if old_price != 0 else 0
-            price_diff = price - old_price
-            
-            volume_signal = None
-            if volume_24h >= VOLUME_THRESHOLD:
-                volume_signal = 'BUY' if price_change > 0 else 'SELL'
-            
-            market_data[product_id].update({
-                'price': price,
-                'volume_24h': volume_24h,
-                'last_size': last_size,
-                'best_bid': best_bid,
-                'best_ask': best_ask,
-                'timestamp': timestamp.isoformat(),
-                'price_change_pct': price_change * 100,
-                'price_change': price_diff,
-                'is_high_volume': volume_24h >= VOLUME_THRESHOLD,
-                'volume_signal': volume_signal,
-            })
-            
-            if market_data[product_id]['high'] < price:
-                market_data[product_id]['high'] = price
-            if market_data[product_id]['low'] > price:
-                market_data[product_id]['low'] = price
-            
-            price_history[product_id].append((timestamp, price))
-            
-            prices = [p for _, p in price_history[product_id]]
-            if len(prices) >= 10:
-                min_price = min(prices)
-                max_price = max(prices)
-                fluctuation = (max_price - min_price) / min_price if min_price > 0 else 0
-                market_data[product_id]['is_trending'] = fluctuation >= PRICE_CHANGE_THRESHOLD
-            
-            # Compute continuous trend score for monitoring
-            volumes = [v for _, v in price_history[product_id]] if len(price_history[product_id]) > 0 else []
-            trend_score = _trend_tracker.compute_trend_score(prices, [])
-            market_data[product_id]['trend_score'] = trend_score.score
-            market_data[product_id]['trend_strength'] = trend_score.strength
-            market_data[product_id]['trend_direction'] = trend_score.direction
-            market_data[product_id]['trend_duration'] = trend_score.duration_bars
 
 
 def set_storage(storage: Storage) -> None:
@@ -332,31 +222,6 @@ def get_trend_summary() -> Dict[str, Any]:
 def trend_summary():
     """API endpoint for trend summary data."""
     return jsonify(get_trend_summary())
-
-
-def broadcast_dashboard_data() -> None:
-    """Push the latest dashboard snapshot to all connected browsers.
-
-    Throttled so high-frequency ticks don't flood the socket. Called from the
-    WebSocket callback after each data update; the browser renders the full
-    snapshot on every received message.
-    """
-    global _last_broadcast
-    now = time.time()
-    if now - _last_broadcast < BROADCAST_INTERVAL_SECONDS:
-        return
-    _last_broadcast = now
-    data = get_dashboard_data()
-    try:
-        socketio.emit('data', data)
-        socket_logger.info(
-            f"broadcast data total_symbols={data['total_symbols']} "
-            f"high_volume={len(data['high_volume'])} "
-            f"trending={len(data['trending'])} "
-            f"buy_recs={len(data['buy_recommendations'])}"
-        )
-    except Exception as e:
-        socket_logger.error(f"broadcast failed: {e}")
 
 
 @socketio.on('connect')

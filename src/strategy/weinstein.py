@@ -20,9 +20,8 @@ own 52-week average) and the market filter requires the index itself to be in
 Stage 2. Positions are exited on a ratcheting trailing stop or when the stock
 rolls into Stage 4; there is no take-profit by default so winners can run.
 
-The strategy exposes evaluate_series() over bar dicts (``accepts_bars`` is True
-so the backtester can detect the bar-based API) and tracks its own position
-state internally, emitting BUY, SELL and HOLD signals per bar.
+The strategy exposes evaluate_series() over bar dicts and tracks its own
+position state internally, emitting BUY, SELL and HOLD signals per bar.
 """
 
 from __future__ import annotations
@@ -46,9 +45,6 @@ class Stage(Enum):
 
 class WeinsteinStrategy:
     """Weinstein Stage Analysis strategy evaluated on weekly bars."""
-
-    #: The backtester uses this flag to detect the bar-based evaluate_series API.
-    accepts_bars = True
 
     #: EMA period handed to TrendTracker, unchanged from the previous version.
     TREND_EMA_PERIOD = 50

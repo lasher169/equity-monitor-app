@@ -15,8 +15,6 @@ from strategy.strategy import Signal, SignalType
 class StubBarStrategy:
     """Strategy exposing the bar-based API and returning canned signals."""
 
-    accepts_bars = True
-
     def __init__(self, signals):
         self.signals = signals
         self.calls = []
@@ -24,19 +22,6 @@ class StubBarStrategy:
     def evaluate_series(self, product_id, bars, index_bars=None):
         """Record the call and return the canned signals."""
         self.calls.append((product_id, bars, index_bars))
-        return self.signals
-
-
-class StubLegacyStrategy:
-    """Strategy exposing the legacy closes/volumes API and canned signals."""
-
-    def __init__(self, signals):
-        self.signals = signals
-        self.calls = []
-
-    def evaluate_series(self, product_id, prices, volumes, historical_avg_volume):
-        """Record the call and return the canned signals."""
-        self.calls.append((product_id, list(prices), list(volumes), historical_avg_volume))
         return self.signals
 
 
@@ -206,30 +191,3 @@ def test_benchmark_matches_buy_and_hold():
     assert result.num_bars == 3
     assert result.start_date == bars[0]["time"].isoformat()
     assert result.end_date == bars[-1]["time"].isoformat()
-
-
-def test_legacy_run_dispatches_to_closes_signature():
-    """A strategy without accepts_bars is called with closes and mean volume."""
-    prices = [100.0, 100.0, 110.0, 110.0]
-    volumes = [1000.0, 1000.0, 1000.0, 1000.0]
-    signals = _signals(4, {
-        0: _signal(SignalType.BUY, 100.0, size=10.0, stop=90.0),
-        2: _signal(SignalType.SELL, 110.0),
-    })
-    strategy = StubLegacyStrategy(signals)
-    backtester = Backtester(strategy, initial_equity=10000.0,
-                            commission_pct=0.0, slippage_bps=0.0)
-
-    result = backtester.run("TEST", prices, volumes, 999.0)
-
-    assert len(strategy.calls) == 1
-    _, called_prices, called_volumes, called_avg = strategy.calls[0]
-    assert called_prices == prices
-    assert called_volumes == volumes
-    assert called_avg == pytest.approx(1000.0)
-    assert result.num_bars == 4
-    assert result.start_date == ""
-    assert result.total_trades == 1
-    assert result.trades[0]["entry_price"] == pytest.approx(100.0)
-    assert result.trades[0]["exit_price"] == pytest.approx(110.0)
-    assert result.final_equity == pytest.approx(10100.0)
