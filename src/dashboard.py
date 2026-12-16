@@ -484,11 +484,26 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
         logger.warning("Initial market data refresh failed: %s", exc)
     _start_refresh_thread()
 
-    # Werkzeug's development server is only allowed when explicitly opted in;
-    # production deployments should front the app with gunicorn or waitress.
+    # Werkzeug's development server is only allowed when explicitly opted in.
+    # Otherwise prefer a real WSGI server (waitress) and fall back to a clear
+    # error rather than crashing with Werkzeug's generic RuntimeError.
     allow_dev_server = os.getenv("DASHBOARD_ALLOW_DEV_SERVER", "").lower() in ("1", "true", "yes")
-    socketio.run(app, host=host, port=port, debug=debug, use_reloader=False,
-                 allow_unsafe_werkzeug=allow_dev_server)
+    if allow_dev_server:
+        socketio.run(app, host=host, port=port, debug=debug, use_reloader=False,
+                     allow_unsafe_werkzeug=True)
+        return
+
+    try:
+        from waitress import serve
+    except ImportError:
+        raise RuntimeError(
+            "No production WSGI server available. Install waitress "
+            "(pip install waitress) or set DASHBOARD_ALLOW_DEV_SERVER=1 to use "
+            "the Werkzeug development server."
+        ) from None
+
+    logger.info("Serving via waitress on %s:%s", host, port)
+    serve(app, host=host, port=port, threads=8)
 
 
 if __name__ == '__main__':
