@@ -548,6 +548,7 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
 
     # Populate the dashboard before serving so the first request already has
     # prices. A network failure must not stop the server from starting.
+    logger.info("Loading prices; the page opens once this finishes")
     try:
         refresh_market_data()
     except Exception as exc:

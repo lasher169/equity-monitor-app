@@ -28,7 +28,7 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(APP_ROOT / ".env")
 
-from logger import get_logger  # noqa: E402
+from logger import get_logger, setup_logging  # noqa: E402
 from dashboard import run_dashboard  # noqa: E402
 
 logger = get_logger("main")
@@ -68,6 +68,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    setup_logging()
     storage = build_storage()
 
     logger.info("Starting dashboard on %s:%s",
