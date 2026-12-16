@@ -5,8 +5,12 @@ would happen live:
 
 - A signal produced on bar i is executed at bar i+1's open, never at the
   signal bar's own close. A signal on the final bar therefore never fills.
-- Protective stops and targets are checked intrabar on the bars that follow
-  the entry and are gap-aware: when a bar opens beyond the stop the fill is
+- A BUY whose trade plan has ``entry_stop`` is a buy-stop-limit order for bar
+  i+1 only. Weekly bars hide whether the low came before the fill, so a bar
+  that touches both the order and the protective stop counts as a loss.
+- Protective stops and targets are checked intrabar from the entry bar on, and
+  a long's stop ratchets up to the strategy's trailing stop after each close.
+  Both are gap-aware: when a bar opens beyond the stop the fill is
   the open, not the stop level. When a stop and a target both sit inside one
   bar's range the stop wins.
 - Slippage is applied adversely to every fill and commission is charged on
@@ -20,6 +24,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .strategy import buy_stop_fill
 
 
 @dataclass
@@ -208,29 +214,9 @@ class Backtester:
             low = float(bar["low"])
             close = float(bar["close"])
             bar_time = self._iso_time(bar.get("time"))
+            exit_open = open_price
 
-            # 1. Protective exits on the current bar, before any new fill.
-            if position != 0 and self.use_stops:
-                level, exit_reason = self._intrabar_exit(
-                    position, open_price, high, low, stop_loss, take_profit
-                )
-                if exit_reason is not None:
-                    fill = self._apply_slippage(level, "sell" if position > 0 else "buy")
-                    equity = self._close_position(equity, position, entry_price, fill)
-                    trades.append(self._record_trade(
-                        product_id, "long" if position > 0 else "short", entry_price,
-                        fill, entry_index, i, position, exit_reason, entry_time, bar_time,
-                    ))
-                    if (fill > entry_price) == (position > 0):
-                        winning += 1
-                    else:
-                        losing += 1
-                    position = 0.0
-                    stop_loss = None
-                    take_profit = None
-                    last_exit_index = i
-
-            # 2. Execute the pending signal from the previous bar at this open.
+            # 1. Execute the pending signal from the previous bar at this open.
             #    Anything still pending here is one bar old and is discarded.
             if pending is not None:
                 signal = pending["signal"]
@@ -252,9 +238,15 @@ class Backtester:
                 elif (pending["kind"] == "entry" and position == 0
                       and (i - last_exit_index) >= self.cooldown_bars):
                     size = self._size_from_plan(signal)
-                    if size > 0:
+                    level = open_price
+                    if size > 0 and "entry_stop" in signal.trade_plan:
+                        level = buy_stop_fill(bar, signal.trade_plan["entry_stop"],
+                                              signal.trade_plan["entry_limit"])
+                        # The position did not exist at the open.
+                        exit_open = level
+                    if size > 0 and level is not None:
                         direction = 1.0 if signal.type.value == "BUY" else -1.0
-                        fill = self._apply_slippage(open_price, "buy" if direction > 0 else "sell")
+                        fill = self._apply_slippage(level, "buy" if direction > 0 else "sell")
                         position = direction * size
                         entry_price = fill
                         entry_index = i
@@ -265,6 +257,29 @@ class Backtester:
                             take_profit = signal.trade_plan.get("take_profit")
                 pending = None
 
+            # 2. Protective exits inside this bar, after the open. This covers a
+            #    position that was only just filled, so a breakout that fails in
+            #    its entry week is stopped out.
+            if position != 0 and self.use_stops:
+                level, exit_reason = self._intrabar_exit(
+                    position, exit_open, high, low, stop_loss, take_profit
+                )
+                if exit_reason is not None:
+                    fill = self._apply_slippage(level, "sell" if position > 0 else "buy")
+                    equity = self._close_position(equity, position, entry_price, fill)
+                    trades.append(self._record_trade(
+                        product_id, "long" if position > 0 else "short", entry_price,
+                        fill, entry_index, i, position, exit_reason, entry_time, bar_time,
+                    ))
+                    if (fill > entry_price) == (position > 0):
+                        winning += 1
+                    else:
+                        losing += 1
+                    position = 0.0
+                    stop_loss = None
+                    take_profit = None
+                    last_exit_index = i
+
             # 3. Queue this bar's signal for the next bar's open.
             signal = signals[i] if i < len(signals) else None
             if signal is not None:
@@ -272,12 +287,15 @@ class Backtester:
                 if kind is not None:
                     pending = {"kind": kind, "signal": signal}
 
+                # 4. Adopt the strategy's trailing stop from the next bar on.
+                trail = signal.indicators.get("stop")
+                if position > 0 and self.use_stops and trail is not None:
+                    stop_loss = trail if stop_loss is None else max(stop_loss, trail)
+
             # Mark to market at the close so drawdown includes open positions.
             if position != 0:
-                if position > 0:
-                    mark_equity = equity + position * (close - entry_price)
-                else:
-                    mark_equity = equity + position * (entry_price - close)
+                # position is signed, so this is correct for longs and shorts.
+                mark_equity = equity + position * (close - entry_price)
             else:
                 mark_equity = equity
 
@@ -383,9 +401,15 @@ class Backtester:
                 filter.
 
         Returns:
-            One Signal per bar (or fewer, which the caller treats as HOLD).
+            One entry per bar, matched by timestamp when the strategy dropped
+            bars; None where a bar has no signal.
         """
-        return self.strategy.evaluate_series(product_id, bars, index_bars)
+        signals = self.strategy.evaluate_series(product_id, bars, index_bars)
+        if len(signals) == len(bars):
+            return signals
+        # The strategy dropped bars with no index match: re-join on timestamp.
+        by_time = {signal.timestamp: signal for signal in signals}
+        return [by_time.get(self._iso_time(bar.get("time"))) for bar in bars]
 
     def _pending_kind(self, signal, position: float) -> Optional[str]:
         """Classify a signal as a pending exit, a pending entry, or nothing.

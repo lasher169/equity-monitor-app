@@ -3,9 +3,9 @@
 Implements Stan Weinstein's four-stage framework for US/ASX equities using
 weekly OHLCV bars and his 30-week moving average:
 
-- Stage 1 (Base/Accumulation): price below a flat or rising MA. No trade.
+- Stage 1 (Base/Accumulation): a flat MA after a Stage 4 decline. No trade.
 - Stage 2 (Advancing): price above a rising MA. The only place to buy.
-- Stage 3 (Top/Distribution): price above a flat or falling MA. No new buys.
+- Stage 3 (Top/Distribution): a flat MA after a Stage 2 advance. No new buys.
 - Stage 4 (Declining): price below a falling MA. Exit long positions.
 
 Two long entries are supported, both requiring a breakout above the base:
@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .indicators import Indicators
 from .risk import RiskManager
-from .strategy import Signal, SignalType
+from .strategy import Signal, SignalType, buy_stop_fill
 from .trend_tracker import TrendTracker
 
 
@@ -49,6 +49,22 @@ class WeinsteinStrategy:
     #: EMA period handed to TrendTracker, unchanged from the previous version.
     TREND_EMA_PERIOD = 50
 
+    #: Gap between a rising MA and the trailing stop beneath it (3%).
+    TRAIL_MA_BUFFER = 0.03
+
+    #: Gap between a pullback low and the initial stop beneath it (1%).
+    STOP_BUFFER = 0.01
+
+    #: Consecutive weeks a Stage 2 or Stage 4 reading must last before it counts
+    #: as a real advance or decline rather than noise inside a base or top.
+    MIN_PHASE_WEEKS = 4
+
+    #: Buy-stop orders trigger this far above resistance (0.1%) ...
+    ENTRY_TRIGGER_BUFFER = 0.001
+
+    #: ... and pay at most this much above the trigger (1%).
+    ENTRY_LIMIT_BUFFER = 0.01
+
     def __init__(self, risk_manager: Optional[RiskManager] = None,
                  ma_period: int = 30,
                  ma_slope_weeks: int = 4,
@@ -62,7 +78,11 @@ class WeinsteinStrategy:
                  enable_continuation_entry: bool = True,
                  trail_lookback: int = 3,
                  reward_risk: Optional[float] = None,
-                 min_history: Optional[int] = None):
+                 min_history: Optional[int] = None,
+                 max_stop_pct: float = 0.15,
+                 min_base_weeks: int = 5,
+                 max_base_depth: float = 0.5,
+                 entry_mode: str = "close"):
         """Initialize the Weinstein strategy.
 
         Args:
@@ -84,14 +104,31 @@ class WeinsteinStrategy:
                 entry (default True).
             enable_continuation_entry: Allow pullback-and-resume entries inside
                 an established Stage 2 (default True).
-            trail_lookback: Weeks of prior lows used for the trailing stop
-                candidate; the stop only ratchets up (default 3).
+            trail_lookback: Weeks of prior lows used for the trailing stop once
+                the MA stops rising; while it rises the stop trails just under
+                the MA. The stop only ratchets up; 0 disables trailing
+                (default 3).
             reward_risk: Take-profit distance as a multiple of the stop
                 distance. None disables the take-profit so the trend can run
                 (default None).
             min_history: Minimum bars before signaling. None computes it from
                 the MA/RS periods (default None).
+            max_stop_pct: Reject entries whose initial stop is further than this
+                fraction below the close (default 0.15).
+            min_base_weeks: Minimum weeks between the end of the Stage 4 decline
+                and a Stage 1 breakout (default 5).
+            max_base_depth: Maximum base height, (high - low) / low, for a Stage
+                1 breakout (default 0.5).
+            entry_mode: "close" buys after a weekly close above resistance.
+                "buy_stop" emits a BUY each week a setup is ready, carrying an
+                order just above resistance (``entry_stop`` and ``entry_limit``
+                in the trade plan) that is live for the following week. Volume
+                is only known afterwards, so a fill on weak volume is sold
+                (default "close").
         """
+        if entry_mode not in ("close", "buy_stop"):
+            raise ValueError(f"Unknown entry_mode: {entry_mode}")
+        self.entry_mode = entry_mode
         self.risk_manager = risk_manager or RiskManager()
         self.ma_period = ma_period
         self.ma_slope_weeks = ma_slope_weeks
@@ -106,6 +143,9 @@ class WeinsteinStrategy:
         self.trail_lookback = trail_lookback
         self.reward_risk = reward_risk
         self.min_history = min_history
+        self.max_stop_pct = max_stop_pct
+        self.min_base_weeks = min_base_weeks
+        self.max_base_depth = max_base_depth
 
         # Trend tracker for lifecycle monitoring
         self.trend_tracker = TrendTracker(ema_period=self.TREND_EMA_PERIOD)
@@ -128,6 +168,51 @@ class WeinsteinStrategy:
         if price > ma:
             return Stage.STAGE_3
         return Stage.STAGE_1
+
+    def _label_stages(self, closes: List[float], ma: List[Optional[float]],
+                      slopes: List[Optional[float]]
+                      ) -> Tuple[List[Optional[Stage]], List[Optional[int]]]:
+        """Label every bar, using the preceding trend to tell bases from tops.
+
+        Price and MA slope identify Stage 2 and Stage 4 directly. Anything in
+        between is a base after a decline (Stage 1) or a top after an advance
+        (Stage 3). A trend only counts once it lasts MIN_PHASE_WEEKS.
+
+        Args:
+            closes: Closes, oldest first.
+            ma: Moving average series.
+            slopes: MA slope per bar.
+
+        Returns:
+            Tuple of (stage per bar, index of the last declining bar per bar).
+            The second value is None unless the last real trend was a decline.
+        """
+        stages: List[Optional[Stage]] = []
+        decline_ends: List[Optional[int]] = []
+        phase: Optional[Stage] = None
+        decline_end: Optional[int] = None
+        previous: Optional[Stage] = None
+        run = 0
+        for i, close in enumerate(closes):
+            if ma[i] is None or slopes[i] is None:
+                stages.append(None)
+                decline_ends.append(None)
+                continue
+            raw = self._classify_stage(close, ma[i], slopes[i])
+            run = run + 1 if raw is previous else 1
+            previous = raw
+            if raw in (Stage.STAGE_2, Stage.STAGE_4):
+                if run >= self.MIN_PHASE_WEEKS:
+                    phase = raw
+                if phase is Stage.STAGE_4 and raw is Stage.STAGE_4:
+                    decline_end = i
+                stages.append(raw)
+            elif phase is None:
+                stages.append(raw)
+            else:
+                stages.append(Stage.STAGE_1 if phase is Stage.STAGE_4 else Stage.STAGE_3)
+            decline_ends.append(decline_end if phase is Stage.STAGE_4 else None)
+        return stages, decline_ends
 
     def _mansfield_rs(self, closes: List[float],
                       index_closes: List[float]) -> List[Optional[float]]:
@@ -163,7 +248,8 @@ class WeinsteinStrategy:
         return mansfield
 
     def evaluate_series(self, product_id: str, bars: List[dict],
-                        index_bars: Optional[List[dict]] = None) -> List[Signal]:
+                        index_bars: Optional[List[dict]] = None,
+                        track_position: bool = True) -> List[Signal]:
         """Evaluate a full weekly bar series, producing signals per bar.
 
         Args:
@@ -171,8 +257,13 @@ class WeinsteinStrategy:
             bars: Weekly OHLCV bar dicts, oldest first, each with ``time``,
                 ``open``, ``high``, ``low``, ``close`` and ``volume``.
             index_bars: Optional weekly bars for the market index (e.g. ^GSPC or
-                ^AXJO). When given, both series are inner-joined on ``time``
-                before any stage, RS or signal calculation.
+                ^AXJO). When given, both series are inner-joined on ISO week
+                before any stage, RS or signal calculation. None means no
+                index filter is wanted; an empty list means the index was
+                wanted but is unavailable, which blocks every entry.
+            track_position: When True, simulate holding each buy until its exit.
+                When False, judge every bar as if flat, so a screen reports a
+                valid breakout even if an earlier simulated buy is still open.
 
         Returns:
             List of Signals, one per (aligned) bar.
@@ -191,11 +282,8 @@ class WeinsteinStrategy:
 
         ma = Indicators.sma(closes, self.ma_period)
         slopes = self._slopes(ma)
-        stages: List[Optional[Stage]] = [
-            self._classify_stage(closes[i], ma[i], slopes[i])
-            if ma[i] is not None and slopes[i] is not None else None
-            for i in range(len(closes))
-        ]
+        stages, decline_ends = self._label_stages(closes, ma, slopes)
+        index_unavailable = index_bars is not None and not index_bars
 
         index_stages: Optional[List[Optional[Stage]]] = None
         mansfield: Optional[List[Optional[float]]] = None
@@ -203,11 +291,7 @@ class WeinsteinStrategy:
             index_closes = [float(bar["close"]) for bar in aligned_index]
             index_ma = Indicators.sma(index_closes, self.ma_period)
             index_slopes = self._slopes(index_ma)
-            index_stages = [
-                self._classify_stage(index_closes[i], index_ma[i], index_slopes[i])
-                if index_ma[i] is not None and index_slopes[i] is not None else None
-                for i in range(len(index_closes))
-            ]
+            index_stages, _ = self._label_stages(index_closes, index_ma, index_slopes)
             mansfield = self._mansfield_rs(closes, index_closes)
 
         min_history = self._min_history(aligned_index is not None)
@@ -217,6 +301,8 @@ class WeinsteinStrategy:
         # Internal position tracking: flat until an entry rule fires.
         in_position = False
         stop: Optional[float] = None
+        # Trade plan of the buy-stop order live during the current bar.
+        order: Optional[Dict[str, Any]] = None
 
         for i in range(n):
             trend_score = self.trend_tracker.compute_trend_score(closes[:i + 1], volumes[:i + 1])
@@ -242,9 +328,54 @@ class WeinsteinStrategy:
             if mansfield is not None:
                 indicators["mansfield_rs"] = mansfield[i]
 
-            # In position: ratchet the stop first, then look for an exit.
+            just_filled = False
+            if order is not None:
+                if buy_stop_fill(stock_bars[i], order["entry_stop"], order["entry_limit"]) is not None:
+                    in_position = just_filled = True
+                    stop = order["stop_loss"]
+                order = None
+
+            # In position: check the resting stop, ratchet it, then look for
+            # an exit at the close.
             if in_position:
-                candidate = self._trail_candidate(i, lows)
+                # The stop set after last week's close is a resting order, so
+                # it fires on this week's low.
+                if stop is not None and lows[i] <= stop:
+                    indicators["stop"] = stop
+                    signals.append(Signal(
+                        product_id=product_id,
+                        type=SignalType.SELL,
+                        price=closes[i],
+                        timestamp=timestamp,
+                        reasons=[
+                            f"Trailing stop hit: low {lows[i]:.2f} reached stop {stop:.2f}",
+                            f"Stage {stage.value} (MA {ma[i]:.2f})",
+                        ],
+                        indicators=indicators,
+                    ))
+                    in_position = False
+                    stop = None
+                    continue
+
+                if just_filled:
+                    window = volumes[max(0, i - self.base_lookback):i]
+                    average = sum(window) / len(window) if window else 0.0
+                    if average > 0 and volumes[i] < self.volume_mult * average:
+                        indicators["volume_multiple"] = volumes[i] / average
+                        signals.append(Signal(
+                            product_id=product_id,
+                            type=SignalType.SELL,
+                            price=closes[i],
+                            timestamp=timestamp,
+                            reasons=[f"Weak breakout volume: {volumes[i] / average:.2f}x "
+                                     f"base average (min {self.volume_mult:.1f}x)"],
+                            indicators=indicators,
+                        ))
+                        in_position = False
+                        stop = None
+                        continue
+
+                candidate = self._trail_candidate(i, lows, ma, slopes)
                 if candidate is not None:
                     stop = candidate if stop is None else max(stop, candidate)
                 indicators["stop"] = stop
@@ -296,6 +427,16 @@ class WeinsteinStrategy:
                 ))
                 continue
 
+            if self.entry_mode == "buy_stop":
+                signal = self._order_signal(
+                    product_id, i, timestamp, stages, decline_ends, closes, highs,
+                    lows, ma, slopes, mansfield, index_stages, index_unavailable, indicators,
+                )
+                signals.append(signal)
+                if track_position and signal.type is SignalType.BUY:
+                    order = signal.trade_plan
+                continue
+
             # Flat: evaluate the base window and the entry rules.
             start = max(0, i - self.base_lookback)
             window_highs = highs[start:i]
@@ -306,9 +447,11 @@ class WeinsteinStrategy:
             base_volume = (sum(window_volumes) / len(window_volumes)) if window_volumes else 0.0
 
             setup = self._entry_setup(
-                i, stages, closes, lows, volumes, ma, slopes, mansfield,
-                index_stages, base_high, base_low, base_volume,
+                i, stages, decline_ends, closes, highs, lows, volumes, ma,
+                slopes, mansfield, index_stages, base_high, base_low, base_volume,
             )
+            if base_volume > 0:
+                indicators["volume_multiple"] = volumes[i] / base_volume
             if setup is None:
                 signals.append(Signal(
                     product_id=product_id,
@@ -324,15 +467,34 @@ class WeinsteinStrategy:
                 ))
                 continue
 
-            plan = self.risk_manager.size_from_stop(closes[i], setup["base_low"])
-            if plan.get("position_size", 0.0) <= 0 or setup["base_low"] >= closes[i]:
+            initial_stop = self._initial_stop(i, lows, base_low)
+            stop_pct = 1.0 - initial_stop / closes[i]
+            rejection = None
+            if index_unavailable:
+                rejection = "Entry blocked: market index data unavailable"
+            elif stop_pct > self.max_stop_pct:
+                rejection = (f"Breakout setup rejected: stop {initial_stop:.2f} is "
+                             f"{stop_pct:.0%} below entry (max {self.max_stop_pct:.0%})")
+            if rejection is not None:
+                signals.append(Signal(
+                    product_id=product_id,
+                    type=SignalType.HOLD,
+                    price=closes[i],
+                    timestamp=timestamp,
+                    reasons=[rejection, setup["setup"]],
+                    indicators=indicators,
+                ))
+                continue
+
+            plan = self.risk_manager.size_from_stop(closes[i], initial_stop)
+            if plan.get("position_size", 0.0) <= 0 or initial_stop >= closes[i]:
                 signals.append(Signal(
                     product_id=product_id,
                     type=SignalType.HOLD,
                     price=closes[i],
                     timestamp=timestamp,
                     reasons=[
-                        f"Breakout setup rejected: invalid stop {setup['base_low']:.2f} "
+                        f"Breakout setup rejected: invalid stop {initial_stop:.2f} "
                         f"for entry {closes[i]:.2f}",
                         setup["setup"],
                     ],
@@ -342,7 +504,7 @@ class WeinsteinStrategy:
 
             take_profit = None
             if self.reward_risk is not None:
-                take_profit = closes[i] + self.reward_risk * (closes[i] - setup["base_low"])
+                take_profit = closes[i] + self.reward_risk * (closes[i] - initial_stop)
                 plan["risk_reward_ratio"] = self.reward_risk
             plan["take_profit"] = take_profit
 
@@ -358,7 +520,7 @@ class WeinsteinStrategy:
                     f"Volume {setup['volume_multiple']:.2f}x base average "
                     f"(min {self.volume_mult:.1f}x)"
                 )
-            reasons.append(f"Structural stop {setup['base_low']:.2f} (base low)")
+            reasons.append(f"Initial stop {initial_stop:.2f} ({stop_pct:.0%} below, under last pullback)")
             if mansfield is not None and mansfield[i] is not None:
                 reasons.append(f"Mansfield RS {mansfield[i]:+.2f} vs index")
             if index_stages is not None and index_stages[i] is not None:
@@ -366,7 +528,7 @@ class WeinsteinStrategy:
 
             indicators["base_high"] = base_high
             indicators["base_low"] = base_low
-            indicators["stop"] = setup["base_low"]
+            indicators["stop"] = initial_stop
 
             signals.append(Signal(
                 product_id=product_id,
@@ -377,13 +539,96 @@ class WeinsteinStrategy:
                 trade_plan=plan,
                 indicators=indicators,
             ))
-            in_position = True
-            stop = setup["base_low"]
+            if track_position:
+                in_position = True
+                stop = initial_stop
 
         return signals
 
-    def _entry_setup(self, i: int, stages: List[Optional[Stage]], closes: List[float],
-                     lows: List[float], volumes: List[float],
+    def _order_signal(self, product_id: str, i: int, timestamp: str,
+                      stages: List[Optional[Stage]], decline_ends: List[Optional[int]],
+                      closes: List[float], highs: List[float], lows: List[float],
+                      ma: List[Optional[float]], slopes: List[Optional[float]],
+                      mansfield: Optional[List[Optional[float]]],
+                      index_stages: Optional[List[Optional[Stage]]],
+                      index_unavailable: bool, indicators: Dict[str, Any]) -> Signal:
+        """Decide whether to have a buy-stop order live next week.
+
+        Uses only bars up to and including ``i``; resistance and support are
+        taken from the ``base_lookback`` bars ending there.
+
+        Returns:
+            A BUY carrying the order, or a HOLD saying why there is none.
+        """
+        def result(reasons, plan=None):
+            return Signal(product_id=product_id,
+                          type=SignalType.BUY if plan else SignalType.HOLD,
+                          price=closes[i], timestamp=timestamp, reasons=reasons,
+                          trade_plan=plan, indicators=indicators)
+
+        start = max(0, i + 1 - self.base_lookback)
+        resistance = max(highs[start:i + 1])
+        trigger = resistance * (1.0 + self.ENTRY_TRIGGER_BUFFER)
+        # The breakout would happen next week, so both checks look from i + 1.
+        if (self.enable_transition_entry and slopes[i] > -self.ma_flat_threshold
+                and self._has_transition(i + 1, stages, decline_ends, highs, lows)):
+            setup = "Stage 1 to Stage 2 breakout"
+        elif (self.enable_continuation_entry and self._stage2_streak(i, stages) >= 4
+              and self._pullback_to_ma(i + 1, lows, ma)):
+            setup = "Stage 2 continuation breakout"
+        else:
+            return result([f"Stage {stages[i].value} - no setup for a buy-stop order"])
+        if trigger <= ma[i]:
+            return result(["No order: resistance is below the moving average", setup])
+        if index_unavailable:
+            return result(["Entry blocked: market index data unavailable", setup])
+        if not self._index_filters_pass(i, mansfield, index_stages):
+            return result(["No order: relative strength or market filter failed", setup])
+
+        stop = self._initial_stop(i, lows, min(lows[start:i + 1]))
+        stop_pct = 1.0 - stop / trigger
+        if stop_pct > self.max_stop_pct:
+            return result([f"No order: stop {stop:.2f} is {stop_pct:.0%} below entry "
+                           f"(max {self.max_stop_pct:.0%})", setup])
+        plan = self.risk_manager.size_from_stop(trigger, stop)
+        if plan.get("position_size", 0.0) <= 0:
+            return result([f"No order: invalid stop {stop:.2f}", setup])
+
+        take_profit = None
+        if self.reward_risk is not None:
+            take_profit = trigger + self.reward_risk * (trigger - stop)
+            plan["risk_reward_ratio"] = self.reward_risk
+        plan.update(stop_loss=stop, take_profit=take_profit, entry_stop=trigger,
+                    entry_limit=trigger * (1.0 + self.ENTRY_LIMIT_BUFFER))
+        indicators["stop"] = stop
+        return result([
+            f"{setup}: buy-stop order at {trigger:.2f}, limit {plan['entry_limit']:.2f}",
+            f"Initial stop {stop:.2f} ({stop_pct:.0%} below, under last pullback)",
+        ], plan)
+
+    def _initial_stop(self, i: int, lows: List[float], base_low: float) -> float:
+        """Place the initial stop just under the last pullback low.
+
+        Args:
+            i: Breakout bar index.
+            lows: Stock lows.
+            base_low: Lowest low of the base window, used when no pullback low
+                exists inside it.
+
+        Returns:
+            Stop price, STOP_BUFFER below the support level.
+        """
+        support = base_low
+        # A pullback low is no higher than the two lows on either side of it.
+        for j in range(i - 2, max(1, i - self.base_lookback - 1), -1):
+            if lows[j] <= min(lows[j - 2:j] + lows[j + 1:j + 3]):
+                support = lows[j]
+                break
+        return support * (1.0 - self.STOP_BUFFER)
+
+    def _entry_setup(self, i: int, stages: List[Optional[Stage]],
+                     decline_ends: List[Optional[int]], closes: List[float],
+                     highs: List[float], lows: List[float], volumes: List[float],
                      ma: List[Optional[float]],
                      slopes: List[Optional[float]],
                      mansfield: Optional[List[Optional[float]]],
@@ -395,7 +640,9 @@ class WeinsteinStrategy:
         Args:
             i: Current bar index.
             stages: Stock stage per bar.
+            decline_ends: Last declining bar per bar, from ``_label_stages``.
             closes: Stock closes.
+            highs: Stock highs.
             lows: Stock lows.
             volumes: Stock volumes.
             ma: Stock moving average series.
@@ -424,7 +671,8 @@ class WeinsteinStrategy:
                 return None
 
         setup = None
-        if self.enable_transition_entry and self._has_transition(i, stages):
+        if self.enable_transition_entry and self._has_transition(
+                i, stages, decline_ends, highs, lows):
             if slopes[i] is None or slopes[i] <= -self.ma_flat_threshold:
                 return None
             setup = "Stage 1 to Stage 2 breakout"
@@ -445,17 +693,33 @@ class WeinsteinStrategy:
             "volume_multiple": volume_multiple,
         }
 
-    def _has_transition(self, i: int, stages: List[Optional[Stage]]) -> bool:
-        """Check for a Stage 1 to Stage 2 transition in the previous 6 bars.
+    def _has_transition(self, i: int, stages: List[Optional[Stage]],
+                        decline_ends: List[Optional[int]],
+                        highs: List[float], lows: List[float]) -> bool:
+        """Check for a genuine Stage 1 base ending in the previous 6 bars.
 
         Args:
             i: Current bar index.
             stages: Stock stage per bar.
+            decline_ends: Last declining bar per bar, from ``_label_stages``.
+            highs: Stock highs.
+            lows: Stock lows.
 
         Returns:
-            True if at least one of the previous six bars was Stage 1.
+            True if a Stage 1 bar within the last six weeks follows a real Stage
+            4 decline, and the base since then is long and tight enough.
         """
-        return any(stage is Stage.STAGE_1 for stage in stages[max(0, i - 6):i])
+        for j in range(i - 1, max(0, i - 6) - 1, -1):
+            if stages[j] is not Stage.STAGE_1 or decline_ends[j] is None:
+                continue
+            start = decline_ends[j] + 1
+            if i - start < self.min_base_weeks:
+                return False
+            base_low = min(lows[start:i])
+            if base_low <= 0:
+                return False
+            return max(highs[start:i]) / base_low - 1.0 <= self.max_base_depth
+        return False
 
     @staticmethod
     def _stage2_streak(i: int, stages: List[Optional[Stage]]) -> int:
@@ -532,19 +796,29 @@ class WeinsteinStrategy:
                 slopes.append((value - ma[j]) / ma[j] / self.ma_slope_weeks)
         return slopes
 
-    def _trail_candidate(self, i: int, lows: List[float]) -> Optional[float]:
-        """Return the trailing stop candidate from prior bars only.
+    def _trail_candidate(self, i: int, lows: List[float],
+                         ma: List[Optional[float]],
+                         slopes: List[Optional[float]]) -> Optional[float]:
+        """Return the trailing stop candidate for the current bar.
+
+        While the MA is rising the stop sits just under it, so normal pullbacks
+        do not end the trade. Once the MA flattens or falls (Stage 3 risk) it
+        tightens to the recent lows.
 
         Args:
             i: Current bar index.
             lows: Stock lows.
+            ma: Stock moving average series.
+            slopes: MA slope per bar.
 
         Returns:
-            Lowest low of the prior ``trail_lookback`` weeks, or None when there
-            is not enough history.
+            Stop candidate, or None when trailing is disabled or there is not
+            enough history.
         """
         if self.trail_lookback <= 0 or i < self.trail_lookback:
             return None
+        if slopes[i] > self.ma_flat_threshold:
+            return ma[i] * (1.0 - self.TRAIL_MA_BUFFER)
         return min(lows[i - self.trail_lookback:i])
 
     def _min_history(self, has_index: bool) -> int:
@@ -566,7 +840,11 @@ class WeinsteinStrategy:
     @staticmethod
     def _align_bars(bars: List[dict],
                     index_bars: Optional[List[dict]]) -> Tuple[List[dict], Optional[List[dict]]]:
-        """Inner-join stock and index bars on their ``time`` value.
+        """Inner-join stock and index bars on their ISO week.
+
+        Weekly bars are stamped with their last trading day, which can differ
+        between a stock and its index (holidays, halts), so the join uses the
+        week rather than the exact date.
 
         Args:
             bars: Stock bars, oldest first.
@@ -579,11 +857,14 @@ class WeinsteinStrategy:
         if not index_bars:
             return list(bars), None
 
-        index_by_time = {bar["time"]: bar for bar in index_bars}
+        def week(bar):
+            return tuple(bar["time"].isocalendar())[:2]
+
+        index_by_week = {week(bar): bar for bar in index_bars}
         stock_aligned: List[dict] = []
         index_aligned: List[dict] = []
         for bar in bars:
-            match = index_by_time.get(bar["time"])
+            match = index_by_week.get(week(bar))
             if match is None:
                 continue
             stock_aligned.append(bar)

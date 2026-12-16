@@ -23,6 +23,8 @@ from data.equity_data import (
     fetch_daily_ohlcv,
     fetch_weekly_ohlcv,
 )
+from data.universe import get_universe
+from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
@@ -52,6 +54,9 @@ socket_logger.setLevel(logging.INFO)
 socket_logger.propagate = False
 
 market_data: Dict[str, Dict[str, Any]] = {}
+# Ranked universe scan output, refreshed alongside the watchlist when
+# SCAN_ENABLED is set. Guarded by the same lock as market_data.
+scan_results: List[Dict[str, Any]] = []
 # Price history holds the daily closes of each watchlist symbol, oldest first.
 # A large maxlen bounds memory while still covering a full cached history.
 price_history: Dict[str, deque] = defaultdict(lambda: deque(maxlen=100000))
@@ -61,6 +66,12 @@ lock = threading.Lock()
 
 # Watchlist of equities shown on the dashboard, comma separated in WATCHLIST.
 DEFAULT_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,META,BHP.AX,CBA.AX,CSL.AX"
+
+# Universe scan settings: off by default because a full scan downloads a lot
+# of history on first run.
+DEFAULT_SCAN_ENABLED = "0"
+DEFAULT_SCAN_LIMIT = "300"
+DEFAULT_SCAN_EXCHANGES = "NASDAQ,NYSE,ASX"
 
 # How often the background thread re-runs the market data refresh.
 DEFAULT_REFRESH_INTERVAL_SECONDS = 21600
@@ -173,21 +184,23 @@ def _latest_indicators(product_id: str, bars: List[dict],
     Args:
         product_id: Ticker being evaluated.
         bars: Weekly OHLCV bar dicts, oldest first.
-        index_bars: Optional weekly bars for the symbol's market index.
+        index_bars: Weekly bars for the symbol's market index; None for no
+            filter, an empty list when the index is unavailable.
 
     Returns:
         The indicators of the last signal that carries a stage, falling back to
-        the last signal's indicators, or an empty dict when there is no signal.
+        the last signal's indicators, merged with the latest signal fields. An
+        empty dict when there is no signal.
     """
     if not bars:
         return {}
-    signals = WeinsteinStrategy().evaluate_series(product_id, bars, index_bars)
+    signals = WeinsteinStrategy().evaluate_series(product_id, bars, index_bars,
+                                                  track_position=False)
     if not signals:
         return {}
-    for signal in reversed(signals):
-        if "stage" in signal.indicators:
-            return signal.indicators
-    return signals[-1].indicators
+    indicators = next((signal.indicators for signal in reversed(signals)
+                       if "stage" in signal.indicators), signals[-1].indicators)
+    return {**indicators, **latest_signal_fields(signals, bars, index_bars)}
 
 
 def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
@@ -215,6 +228,10 @@ def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
         "mansfield_rs": None,
         "week52_high": None,
         "week52_low": None,
+        "signal": None,
+        "signal_reasons": [],
+        "stop": None,
+        "week_ending": None,
     }
 
     if daily:
@@ -244,7 +261,53 @@ def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
     entry["ma30w"] = indicators.get("ma")
     entry["ma_slope"] = indicators.get("ma_slope")
     entry["mansfield_rs"] = indicators.get("mansfield_rs")
+    entry["signal"] = indicators.get("signal")
+    entry["signal_reasons"] = indicators.get("signal_reasons", [])
+    entry["stop"] = indicators.get("stop")
+    entry["week_ending"] = indicators.get("week_ending")
     return entry
+
+
+def _scan_enabled() -> bool:
+    """Report whether the universe scan is switched on.
+
+    Returns:
+        True when SCAN_ENABLED is set to a truthy value.
+    """
+    return os.getenv("SCAN_ENABLED", DEFAULT_SCAN_ENABLED).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _refresh_universe_scan(start: str) -> None:
+    """Scan the constituent universe and store the ranked results.
+
+    A scan failure is logged and swallowed so the watchlist refresh still
+    completes; the previous scan_results are left untouched in that case.
+
+    Args:
+        start: Inclusive start date for the fetched history.
+    """
+    if not _scan_enabled():
+        return
+
+    started = time.monotonic()
+    try:
+        exchanges = [name.strip() for name in
+                     os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+                     if name.strip()]
+        limit = int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))
+        universe = get_universe(exchanges)
+        results = scan_universe(universe, exchanges=exchanges, limit=limit, start=start)
+        ranked = [result.to_dict() for result in rank_results(results)]
+        with lock:
+            scan_results.clear()
+            scan_results.extend(ranked)
+        logger.info("Universe scan ranked %d symbols in %.1fs",
+                    len(ranked), time.monotonic() - started)
+    except Exception as exc:
+        logger.warning("Universe scan failed after %.1fs: %s",
+                       time.monotonic() - started, exc)
 
 
 def refresh_market_data(start: str = "2010-01-01") -> None:
@@ -294,7 +357,7 @@ def _do_refresh(start: str) -> None:
             daily = fetch_daily_ohlcv(symbol, start)
             weekly = fetch_weekly_ohlcv(symbol, start)
             entry = _build_symbol_entry(
-                symbol, daily, weekly, index_weekly.get(_index_symbol_for(symbol)) or None
+                symbol, daily, weekly, index_weekly.get(_index_symbol_for(symbol), [])
             )
         except Exception as exc:
             logger.warning("Failed to refresh %s: %s", symbol, exc)
@@ -307,6 +370,7 @@ def _do_refresh(start: str) -> None:
             history.extend((bar["time"], bar["close"]) for bar in daily)
 
     logger.info("Market data refreshed for %d symbols", len(market_data))
+    _refresh_universe_scan(start)
 
 
 @app.teardown_appcontext
@@ -325,8 +389,8 @@ def get_dashboard_data() -> Dict[str, Any]:
     """Get formatted data for dashboard display.
 
     Returns:
-        Dictionary with the watchlist symbols in configured order and the
-        market stage of each index.
+        Dictionary with the watchlist symbols in configured order, the market
+        stage of each index and the ranked universe scan payload.
     """
     with lock:
         symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
@@ -334,6 +398,11 @@ def get_dashboard_data() -> Dict[str, Any]:
         market_stage_us = index_stages.get(US_INDEX_SYMBOL)
         market_stage_au = index_stages.get(AU_INDEX_SYMBOL)
         refreshing = _refreshing
+        scan_payload = {
+            "enabled": _scan_enabled(),
+            "count": len(scan_results),
+            "results": [dict(result) for result in scan_results[:100]],
+        }
 
     # Newest bar date across the watchlist, so the UI can show data age
     # instead of implying the prices are live.
@@ -350,6 +419,7 @@ def get_dashboard_data() -> Dict[str, Any]:
         'data_as_of': data_as_of,
         'market_stage_us': market_stage_us,
         'market_stage_au': market_stage_au,
+        'scan': scan_payload,
         'timestamp': datetime.utcnow().isoformat()
     })
 
@@ -478,6 +548,7 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
 
     # Populate the dashboard before serving so the first request already has
     # prices. A network failure must not stop the server from starting.
+    logger.info("Loading prices; the page opens once this finishes")
     try:
         refresh_market_data()
     except Exception as exc:

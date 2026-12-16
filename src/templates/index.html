@@ -427,6 +427,7 @@
                         <th>Last</th>
                         <th>Change %</th>
                         <th>Stage</th>
+                        <th>Signal</th>
                         <th>30W MA</th>
                         <th>MA slope</th>
                         <th>Mansfield RS</th>
@@ -434,7 +435,32 @@
                     </tr>
                 </thead>
                 <tbody>
-                    <tr><td colspan="8" class="loading">Loading...</td></tr>
+                    <tr><td colspan="9" class="loading">Loading...</td></tr>
+                </tbody>
+            </table>
+        </div>
+
+        <div class="panel">
+            <div class="panel-title">
+                <span class="panel-icon">🔭</span>
+                Universe Scan — buy signals, then Stage 2 leaders
+            </div>
+            <table id="scan-table">
+                <thead>
+                    <tr>
+                        <th>Rank</th>
+                        <th>Symbol</th>
+                        <th>Exchange</th>
+                        <th>Stage</th>
+                        <th>Signal</th>
+                        <th>Price</th>
+                        <th>Change %</th>
+                        <th>MA Slope</th>
+                        <th>Mansfield RS</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr><td colspan="9" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -516,6 +542,7 @@
             updateStats(data);
             updateMarket(data);
             updateWatchlist(data.symbols || [], data.refreshing);
+            updateScan(data.scan);
         }
 
         function updateStatusBanner(data) {
@@ -571,7 +598,7 @@
                 const msg = refreshing
                     ? 'Downloading market data…'
                     : 'Data downloaded — no trends detected on the watchlist right now.';
-                tbody.innerHTML = `<tr><td colspan="8" class="loading">${msg}</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="9" class="loading">${msg}</td></tr>`;
                 return;
             }
 
@@ -589,10 +616,49 @@
                         <td class="price">${fmtPrice(c.price)}</td>
                         <td class="${changeClass}">${change == null ? '—' : changeSign + parseFloat(change).toFixed(2) + '%'}</td>
                         <td class="${stageClass(c.stage)}">${stageLabel(c.stage)}</td>
+                        <td class="${c.signal === 'BUY' ? 'positive' : 'neutral'}">${signalLabel(c)}</td>
                         <td>${fmtPrice(c.ma30w)}</td>
                         <td>${slope}</td>
                         <td>${fmtNumber(c.mansfield_rs, 2)}</td>
                         <td>${range}</td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        function signalLabel(row) {
+            if (row.signal !== 'BUY') return '—';
+            return row.stop == null ? 'BUY' : `BUY (stop ${fmtPrice(row.stop)})`;
+        }
+
+        function updateScan(scan) {
+            const tbody = document.querySelector('#scan-table tbody');
+            if (!tbody) return;
+            if (!scan || !scan.enabled) {
+                tbody.innerHTML = '<tr><td colspan="9" class="loading">Universe scan disabled — set SCAN_ENABLED=1</td></tr>';
+                return;
+            }
+            const results = scan.results || [];
+            if (results.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="9" class="loading">Scanning universe…</td></tr>';
+                return;
+            }
+            tbody.innerHTML = results.map((r, index) => {
+                const change = r.change_pct;
+                const changeClass = change == null ? 'neutral' : (change >= 0 ? 'positive' : 'negative');
+                const changeSign = change != null && change >= 0 ? '+' : '';
+                const slope = r.ma_slope == null ? '—' : `${(r.ma_slope * 100).toFixed(2)}%`;
+                return `
+                    <tr>
+                        <td>${index + 1}</td>
+                        <td><span class="symbol-name">${r.symbol}</span></td>
+                        <td>${r.exchange || '—'}</td>
+                        <td class="${stageClass(r.stage)}">${stageLabel(r.stage)}</td>
+                        <td class="${r.signal === 'BUY' ? 'positive' : 'neutral'}">${signalLabel(r)}</td>
+                        <td class="price">${fmtPrice(r.price)}</td>
+                        <td class="${changeClass}">${change == null ? '—' : changeSign + parseFloat(change).toFixed(2) + '%'}</td>
+                        <td>${slope}</td>
+                        <td>${fmtNumber(r.mansfield_rs, 2)}</td>
                     </tr>
                 `;
             }).join('');

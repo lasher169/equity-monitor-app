@@ -12,8 +12,9 @@ from __future__ import annotations
 import csv
 import math
 import os
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, List, Optional
+from zoneinfo import ZoneInfo
 
 try:
     from strategy.timeframes import resample_daily_to_weekly
@@ -229,6 +230,19 @@ def _cache_is_stale(bars: List[dict], max_age_days: int = None) -> bool:
     return (datetime.utcnow() - last_bar).days > limit
 
 
+def _exchange_time(symbol: str, epoch: Optional[float] = None) -> datetime:
+    """Exchange-local naive time for an epoch (default: now)."""
+    au = symbol.endswith(".AX") or symbol == AU_INDEX_SYMBOL
+    zone = ZoneInfo("Australia/Sydney" if au else "America/New_York")
+    moment = datetime.now(zone) if epoch is None else datetime.fromtimestamp(epoch, zone)
+    return moment.replace(tzinfo=None)
+
+
+def _week_settled(day: datetime) -> datetime:
+    """Friday 18:00 of the bar's week, safely after both markets close."""
+    return day + timedelta(days=4 - day.weekday(), hours=18)
+
+
 def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
                       cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
     """Fetch daily OHLCV bars for a symbol, using the CSV cache when present.
@@ -248,7 +262,13 @@ def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
     cached: List[dict] = []
     if os.path.exists(path):
         cached = _load_cached_bars(path)
-        if cached and (end is not None or not _cache_is_stale(cached)):
+        now = _exchange_time(symbol)
+        settled = _week_settled(datetime(now.year, now.month, now.day))
+        if settled > now:
+            settled -= timedelta(days=7)
+        missed_close = _exchange_time(symbol, os.path.getmtime(path)) < settled
+        if cached and (end is not None
+                       or not (missed_close or _cache_is_stale(cached))):
             return cached
 
     import yfinance as yf
@@ -280,7 +300,19 @@ def fetch_weekly_ohlcv(symbol: str, start: str, end: Optional[str] = None,
         cache_dir: Directory for the CSV cache.
 
     Returns:
-        Weekly bar dicts oldest first, keyed the same way as daily bars.
+        Completed weekly bar dicts oldest first, keyed the same way as daily
+        bars. A week still in progress when the data was fetched is dropped.
     """
     daily = fetch_daily_ohlcv(symbol, start, end, cache_dir)
-    return resample_daily_to_weekly(daily)
+    weekly = resample_daily_to_weekly(daily)
+
+    # Judge completeness by when the data was FETCHED, not by today's date: a
+    # cache written mid-Friday is still partial when it is read on Saturday.
+    path = _cache_path(symbol, start, end, cache_dir)
+    fetched = os.path.getmtime(path) if os.path.exists(path) else None
+    as_of = _exchange_time(symbol, fetched)
+    if end is not None:
+        as_of = min(as_of, datetime.fromisoformat(end))
+    while weekly and _week_settled(weekly[-1]["time"]) > as_of:
+        weekly.pop()
+    return weekly
