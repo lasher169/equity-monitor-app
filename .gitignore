@@ -1,3 +1,12 @@
 .venv/
 *.log
 data_cache/
+.ai/
+
+# Local secrets — never commit. Ship .env.example instead.
+.env
+.env.*
+!.env.example
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

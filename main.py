@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Entry point for the equity monitor application.
 
-Starts the live dashboard server. If SUPABASE_URL (a PostgreSQL connection
-string) is configured, the dashboard also queries open buy recommendations
-from the signals table; otherwise it runs without database access.
+Starts the live dashboard server.
 
 Usage:
     python main.py [--port PORT] [--host HOST]
 
 Environment variables:
-    SUPABASE_URL       PostgreSQL connection string (optional).
-    DASHBOARD_HOST     Bind address (default 0.0.0.0).
+    DASHBOARD_HOST     Bind address (default 127.0.0.1).
     DASHBOARD_PORT     Bind port (default 3001).
+    DASHBOARD_CORS_ORIGINS     Comma-separated allowed origins (default: none).
+    DASHBOARD_ALLOW_DEV_SERVER Set to 1 to permit the Werkzeug dev server.
 """
 
 import argparse
@@ -61,7 +60,7 @@ def build_storage():
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Run the equity monitor dashboard.")
     parser.add_argument("--host", default=os.getenv("DASHBOARD_HOST"),
-                        help="Bind address (default: DASHBOARD_HOST env or 0.0.0.0)")
+                        help="Bind address (default: DASHBOARD_HOST env or 127.0.0.1)")
     parser.add_argument("--port", type=int, default=None,
                         help="Bind port (default: DASHBOARD_PORT env or 3001)")
     return parser.parse_args(argv)
@@ -72,7 +71,7 @@ def main(argv=None):
     storage = build_storage()
 
     logger.info("Starting dashboard on %s:%s",
-                args.host or os.getenv("DASHBOARD_HOST", "0.0.0.0"),
+                args.host or os.getenv("DASHBOARD_HOST", "127.0.0.1"),
                 args.port or os.getenv("DASHBOARD_PORT", "3001"))
     try:
         run_dashboard(host=args.host, port=args.port, storage=storage)

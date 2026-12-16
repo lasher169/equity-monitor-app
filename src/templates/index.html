@@ -392,10 +392,6 @@
                 <div class="stat-label">Stage 2 (Advancing)</div>
                 <div class="stat-value" id="stage2-count">0</div>
             </div>
-            <div class="stat-card">
-                <div class="stat-label">Buy Recommendations</div>
-                <div class="stat-value" id="buy-count">0</div>
-            </div>
         </div>
 
         <div class="panel">
@@ -439,29 +435,6 @@
                 </thead>
                 <tbody>
                     <tr><td colspan="8" class="loading">Loading...</td></tr>
-                </tbody>
-            </table>
-        </div>
-
-        <div class="panel">
-            <div class="panel-title">
-                <span class="panel-icon">📈</span>
-                Buy Symbols (Recommendations)
-            </div>
-            <table id="buy-table">
-                <thead>
-                    <tr>
-                        <th>Asset</th>
-                        <th>Current Price</th>
-                        <th>Since Buy</th>
-                        <th>Stop Loss</th>
-                        <th>Take Profit</th>
-                        <th>R:R</th>
-                        <th>Time</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    <tr><td colspan="7" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
         </div>
@@ -543,7 +516,6 @@
             updateStats(data);
             updateMarket(data);
             updateWatchlist(data.symbols || [], data.refreshing);
-            updateBuyTable(data.buy_recommendations || []);
         }
 
         function updateStatusBanner(data) {
@@ -567,7 +539,8 @@
                 el.style.color = '#c0392b';
                 el.style.display = 'block';
             } else if (!symbols.some(s => s.stage === 'STAGE_2')) {
-                el.textContent = 'Data loaded — no Stage 2 (advancing) trends detected on the watchlist right now.';
+                const asOf = data.data_as_of ? ` (data as of ${String(data.data_as_of).slice(0, 10)})` : '';
+                el.textContent = `Data loaded${asOf} — no Stage 2 (advancing) trends detected on the watchlist right now.`;
                 el.style.background = '#fdf6e3';
                 el.style.color = '#b26a00';
                 el.style.display = 'block';
@@ -581,7 +554,6 @@
             document.getElementById('total-symbols').textContent = data.total_symbols;
             document.getElementById('stage2-count').textContent =
                 symbols.filter(s => s.stage === 'STAGE_2').length;
-            document.getElementById('buy-count').textContent = data.buy_recommendations.length;
         }
 
         function updateMarket(data) {
@@ -623,32 +595,6 @@
                         <td>${range}</td>
                     </tr>
                 `;
-            }).join('');
-        }
-
-        function updateBuyTable(buyRecommendations) {
-            const tbody = document.querySelector('#buy-table tbody');
-            if (buyRecommendations.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="7" class="loading">No buy recommendations yet</td></tr>';
-                return;
-            }
-
-            tbody.innerHTML = buyRecommendations.map(c => {
-                const change = c.change_since_buy_pct;
-                const changeClass = change >= 0 ? 'positive' : 'negative';
-                const changeSign = change >= 0 ? '+' : '';
-                const recTime = c.signal_time ? new Date(c.signal_time).toLocaleString() : '—';
-                return `
-                <tr onclick="showSymbolDetails('${c.product_id}')">
-                    <td><span class="symbol-name">${c.product_id}</span></td>
-                    <td class="price">$${fmtPrice(c.current_price)}</td>
-                    <td class="${changeClass}">${changeSign}${parseFloat(change).toFixed(2)}%</td>
-                    <td>${c.stop_loss != null ? '$' + fmtPrice(c.stop_loss) : '—'}</td>
-                    <td>${c.take_profit != null ? '$' + fmtPrice(c.take_profit) : '—'}</td>
-                    <td>${c.risk_reward_ratio != null ? parseFloat(c.risk_reward_ratio).toFixed(2) : '—'}</td>
-                    <td>${recTime}</td>
-                </tr>
-            `;
             }).join('');
         }
 
@@ -779,7 +725,7 @@
             console.log(
                 '[socket:data #' + socketDataCount + ']',
                 'total_symbols=' + data.total_symbols,
-                'buy_recs=' + data.buy_recommendations.length,
+                'as_of=' + (data.data_as_of || 'n/a'),
                 'ts=' + new Date().toISOString()
             );
             updateDashboard(data);

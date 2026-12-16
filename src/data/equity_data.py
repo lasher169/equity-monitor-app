@@ -25,9 +25,11 @@ AU_INDEX_SYMBOL = "^AXJO"
 
 DEFAULT_CACHE_DIR = "data_cache"
 
-# Cached CSVs are reused verbatim, including "latest" ranges. Backtests accept
-# this: no staleness check is performed, delete the cache file to refetch.
-CACHE_STALENESS_NOTE = "cache files are reused as-is; no staleness check"
+# Cached CSVs for "latest" ranges are revalidated against the last bar date so
+# a long-running dashboard cannot freeze on stale prices. Historical ranges
+# (explicit end date) are immutable and always reused as-is.
+CACHE_STALENESS_NOTE = "latest-range caches are refetched when the last bar is stale"
+CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "4"))
 
 BAR_FIELDS = ("time", "open", "high", "low", "close", "volume")
 
@@ -207,6 +209,26 @@ def _write_cached_bars(path: str, bars: List[dict]) -> None:
             })
 
 
+def _cache_is_stale(bars: List[dict], max_age_days: int = None) -> bool:
+    """Report whether a cached "latest" series has stopped advancing.
+
+    Args:
+        bars: Cached bar dicts, oldest first.
+        max_age_days: Maximum tolerated age of the last bar in days; defaults
+            to ``CACHE_MAX_AGE_DAYS``.
+
+    Returns:
+        True when the series is empty or its last bar is older than the limit.
+    """
+    if not bars:
+        return True
+    limit = CACHE_MAX_AGE_DAYS if max_age_days is None else max_age_days
+    last_bar = bars[-1].get("time")
+    if not isinstance(last_bar, datetime):
+        return True
+    return (datetime.utcnow() - last_bar).days > limit
+
+
 def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
                       cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
     """Fetch daily OHLCV bars for a symbol, using the CSV cache when present.
@@ -223,9 +245,10 @@ def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
         ``open``, ``high``, ``low``, ``close`` and ``volume``.
     """
     path = _cache_path(symbol, start, end, cache_dir)
+    cached: List[dict] = []
     if os.path.exists(path):
         cached = _load_cached_bars(path)
-        if cached:
+        if cached and (end is not None or not _cache_is_stale(cached)):
             return cached
 
     import yfinance as yf
@@ -242,7 +265,8 @@ def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
     bars = _frame_to_bars(frame)
     if bars:
         _write_cached_bars(path, bars)
-    return bars
+        return bars
+    return cached
 
 
 def fetch_weekly_ohlcv(symbol: str, start: str, end: Optional[str] = None,

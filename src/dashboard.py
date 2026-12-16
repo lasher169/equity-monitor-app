@@ -28,8 +28,11 @@ from strategy.weinstein import WeinsteinStrategy
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
 
 app = Flask(__name__, template_folder='templates', static_folder='static')
-CORS(app)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+# CORS origins are opt-in via DASHBOARD_CORS_ORIGINS (comma-separated). The
+# dashboard is same-origin behind nginx, so wildcard CORS is unnecessary.
+_CORS_ORIGINS = [o.strip() for o in os.getenv("DASHBOARD_CORS_ORIGINS", "").split(",") if o.strip()]
+CORS(app, origins=_CORS_ORIGINS)
+socketio = SocketIO(app, cors_allowed_origins=_CORS_ORIGINS, async_mode="threading")
 
 logger = get_logger("dashboard")
 
@@ -322,8 +325,8 @@ def get_dashboard_data() -> Dict[str, Any]:
     """Get formatted data for dashboard display.
 
     Returns:
-        Dictionary with the watchlist symbols in configured order, the market
-        stage of each index and the open buy recommendations.
+        Dictionary with the watchlist symbols in configured order and the
+        market stage of each index.
     """
     with lock:
         symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
@@ -332,46 +335,21 @@ def get_dashboard_data() -> Dict[str, Any]:
         market_stage_au = index_stages.get(AU_INDEX_SYMBOL)
         refreshing = _refreshing
 
-    # Buy recommendations from the signals table (open BUY signals).
-    # Enrich each with the current price so the panel reflects the
-    # present state rather than the price at the time the signal fired.
-    buy_recommendations: List[Dict[str, Any]] = []
-    if _storage is not None:
-        try:
-            buy_recommendations = _storage.get_open_buy_recommendations()
-        except Exception as e:
-            print(f"Failed to load buy recommendations: {e}")
-
-    live_by_id = {c['product_id']: c for c in symbols}
-    for rec in buy_recommendations:
-        live = live_by_id.get(rec['product_id'])
-        if live is not None and live.get('price') is not None:
-            rec['current_price'] = live['price']
-            entry = rec.get('price')
-            if entry:
-                entry = float(entry)
-                rec['change_since_buy_pct'] = (live['price'] - entry) / entry * 100.0
-            else:
-                rec['change_since_buy_pct'] = 0.0
-        else:
-            rec['current_price'] = rec.get('price')
-            rec['change_since_buy_pct'] = 0.0
-
-    # Order recommendations by when the BUY was placed, most recent first.
-    # The SQL query returns rows ordered by product_id (DISTINCT ON), so we
-    # re-sort here by signal_time descending.
-    buy_recommendations.sort(
-        key=lambda r: r.get('signal_time') or datetime.min,
-        reverse=True,
-    )
+    # Newest bar date across the watchlist, so the UI can show data age
+    # instead of implying the prices are live.
+    data_as_of = None
+    for entry in symbols:
+        bar_time = entry.get('time')
+        if bar_time and (data_as_of is None or bar_time > data_as_of):
+            data_as_of = bar_time
 
     return _serialize_for_json({
         'total_symbols': len(symbols),
         'symbols': symbols,
         'refreshing': refreshing,
+        'data_as_of': data_as_of,
         'market_stage_us': market_stage_us,
         'market_stage_au': market_stage_au,
-        'buy_recommendations': buy_recommendations,
         'timestamp': datetime.utcnow().isoformat()
     })
 
@@ -495,7 +473,7 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
     """
     if storage is not None:
         set_storage(storage)
-    host = host or os.getenv("DASHBOARD_HOST", "0.0.0.0")
+    host = host or os.getenv("DASHBOARD_HOST", "127.0.0.1")
     port = port or int(os.getenv("DASHBOARD_PORT", "3001"))
 
     # Populate the dashboard before serving so the first request already has
@@ -506,8 +484,11 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
         logger.warning("Initial market data refresh failed: %s", exc)
     _start_refresh_thread()
 
+    # Werkzeug's development server is only allowed when explicitly opted in;
+    # production deployments should front the app with gunicorn or waitress.
+    allow_dev_server = os.getenv("DASHBOARD_ALLOW_DEV_SERVER", "").lower() in ("1", "true", "yes")
     socketio.run(app, host=host, port=port, debug=debug, use_reloader=False,
-                 allow_unsafe_werkzeug=True)
+                 allow_unsafe_werkzeug=allow_dev_server)
 
 
 if __name__ == '__main__':
