@@ -95,6 +95,9 @@ def backtest_symbol(row: dict) -> dict:
             at_open = trade["exit_reason"] == "signal"
             index_return = last["open" if at_open else "close"] / first["open"] - 1
             notional = trade["position_size"] * trade["entry_price"]
+            # Trade records include slippage but not the 0.1% commission per side.
+            pnl = trade["pnl"] - 0.001 * trade["position_size"] * (
+                trade["entry_price"] + trade["exit_price"])
             signal = signals[bars[entry - 1]["time"].isoformat()]
             out.append({
                 "symbol": row["symbol"], "exchange": row["exchange"], "cap": cap,
@@ -103,10 +106,10 @@ def backtest_symbol(row: dict) -> dict:
                 "entry": trade["entry_time"][:10], "exit": trade["exit_time"][:10],
                 "weeks": exit_ - entry, "reason": trade["exit_reason"],
                 "turnover": sum(b["close"] * b["volume"] for b in base) / len(base),
-                "return_pct": trade["return_pct"], "index_pct": index_return * 100,
+                "return_pct": pnl / notional * 100, "index_pct": index_return * 100,
                 # Profit as a percentage of the account, where 1% is risked.
-                "account_pct": trade["pnl"] / EQUITY * 100,
-                "excess_pct": (trade["pnl"] - notional * index_return) / EQUITY * 100,
+                "account_pct": pnl / EQUITY * 100,
+                "excess_pct": (pnl - notional * index_return) / EQUITY * 100,
             })
     return {"status": "ok", "trades": out}
 

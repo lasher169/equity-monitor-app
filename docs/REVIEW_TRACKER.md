@@ -64,7 +64,7 @@ The middle column was an uncommitted version, so it cannot be re-run from git.
 
 **These results do not show that the strategy makes money.** Eight trades is far too few, the stocks are mostly tickers starting with "A" plus the watchlist, and failed companies are under-represented. The two earlier columns also come from a backtester that mishandled stops.
 
-## Decision needed: the 15% stop cap
+## Decided: keep the 15% stop cap
 
 The cap now blocks every Stage 1 buy in this sample. All 30 breakouts that passed the stage, volume, index and RS checks had stops 17% or more away, because the strategy waits for a weekly close and a rising SMA, by which time the price has moved well clear of support.
 
@@ -75,7 +75,7 @@ The cap now blocks every Stage 1 buy in this sample. All 30 breakouts that passe
 | 25% | 22 | 5 | +23,157 |
 | None | 45 | 10 | +45,678 |
 
-Recommendation: keep 15% until it has been tested on a few hundred stocks. Picking the most profitable row from 36 stocks would be fitting the rule to the sample.
+Kept at 15%, the guideline in the book (see the full-market results below). Picking the most profitable row from 36 stocks would be fitting the rule to the sample.
 
 ## Wide test: all NASDAQ, NYSE and ASX companies
 
@@ -96,18 +96,39 @@ Decision rule, written before seeing any results:
 - Switch only if buy-stop has the higher average per trade and the higher total, both before 2019 and from 2019 on, and the higher average still holds without its best 1% of trades.
 - Otherwise keep the current entry.
 
+### Results, 17 Dec 2026
+
+`.venv/bin/python scripts/wide_test.py --until 2026-12-12 --entry close buy_stop`
+
+7,210 companies: 6,322 tested, 618 without enough history (including 217 ASX codes with no Yahoo data), 270 dropped for suspected price errors. Figures are the average per trade minus the index, as a percentage of the account, after slippage and commission.
+
+| Entry | Stop cap | Trades before 2019 | Result | Without best 1% | Trades from 2019 | Result | Without best 1% |
+|---|---|---|---|---|---|---|---|
+| Next open | 10% | 107 | +0.204 | +0.089 | 64 | -0.235 | -0.289 |
+| **Next open (current)** | **15%** | 415 | +0.226 | +0.126 | 296 | -0.097 | -0.151 |
+| Next open | 20% | 832 | +0.289 | +0.149 | 658 | -0.060 | -0.127 |
+| Next open | 25% | 1,196 | +0.301 | +0.150 | 1,090 | -0.055 | -0.126 |
+| Next open | None | 2,066 | +0.221 | +0.084 | 2,987 | -0.070 | -0.142 |
+| Buy-stop | 15% | 12,651 | -0.050 | -0.094 | 8,813 | -0.063 | -0.092 |
+| Buy-stop | 20% | 18,746 | -0.035 | -0.082 | 15,288 | -0.050 | -0.079 |
+
+- **Stop cap:** 20% and 25% both meet the rule for replacing 15%. The gaps are within chance: 20% minus 15% is +0.062 (95% range -0.097 to +0.235) before 2019 and +0.037 (-0.066 to +0.136) since. The rule set no minimum gap and did not say how to choose between two passing caps. Decision by the owner: follow the book's guideline and keep 15%, overriding the rule.
+- **Buy-stop entry:** fails the rule, so the current entry stays. About 95% of its trades were closed by a sell signal within a week, the pattern the weak-volume rule produces (exit reasons were not counted separately).
+- **Since 2019 no version beat the index on average.**
+- The first run left out commission. It was fixed and rerun before these figures were recorded; neither verdict changed.
+
 ## Breakout study: do 80% pull back, and what do the rest have in common?
 
-Run `.venv/bin/python scripts/breakout_study.py --until 2026-12-12`. Exploratory: it changes no rule. Interim run on 17 Dec 2026 with all NASDAQ and NYSE data but about a third of ASX companies missing. Stocks trading under 1 million a week are excluded.
+Run `.venv/bin/python scripts/breakout_study.py --until 2026-12-12`. Exploratory: it changes no rule. Run on 17 Dec 2026 with every company Yahoo had data for. Stocks trading under 1 million a week are excluded.
 
 | Group | Breakouts | Reached +50% before -15% | Median best gain in a year | Median one-year return |
 |---|---|---|---|---|
-| All | 9,309 | 20% | +27% | +9.7% |
-| Pulled back within 13 weeks | 8,495 | 17% | +25% | +8.4% |
-| Never pulled back | 814 | 53% | +57% | +31.4% |
+| All | 9,592 | 20% | +27% | +9.6% |
+| Pulled back within 13 weeks | 8,763 | 17% | +25% | +8.3% |
+| Never pulled back | 829 | 53% | +57% | +31.2% |
 
 - 84% fell back to the exact breakout level within 13 weeks, and 91% to within 2% of it.
-- 432 of the 1,846 that reached +50% first (23%) never pulled back.
+- 440 of the 1,897 that reached +50% first (23%) never pulled back.
 - High breakout volume and a close well above the breakout level made "no pullback" more likely, both before 2019 and since, at similar volatility.
 - No trait improved the one-year return against the index in both periods, once stocks of similar volatility were compared.
 - Returns assume buying at the next week's open and holding a year with no stop, before costs. Delisted companies are missing.
@@ -123,3 +144,4 @@ Not fixed by Weinstein's book and not tuned: 3% gap under the SMA, 0.1% trigger 
 | 2026-12-17 | 1-3 | Done |
 | 2026-12-17 | 4-9 | Done. Found that the stop cap blocks all Stage 1 buys in the sample |
 | 2026-12-17 | - | Added the buy-stop entry (off by default, not yet judged) and the breakout study |
+| 2026-12-17 | - | Ran the full-market tests. Buy-stop rejected. 20% and 25% stop caps pass the rule narrowly, but the owner chose to keep the book's 15% |
