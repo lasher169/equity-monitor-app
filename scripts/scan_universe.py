@@ -97,7 +97,7 @@ def print_table(ranked: List[ScanResult], top: int) -> None:
         ranked: Ranked, error-free scan results.
         top: Maximum number of rows to print.
     """
-    print(f"\n{'rank':>4}  {'symbol':10s} {'exch':6s} {'stage':8s} "
+    print(f"\n{'rank':>4}  {'symbol':10s} {'exch':6s} {'stage':8s} {'signal':6s} "
           f"{'price':>10s} {'chg %':>8s} {'MA slope':>9s} {'Mansfield':>10s}")
     if not ranked:
         print("  no results")
@@ -106,7 +106,8 @@ def print_table(ranked: List[ScanResult], top: int) -> None:
         change = "—" if result.change_pct is None else f"{result.change_pct:+.2f}"
         slope = "—" if result.ma_slope is None else f"{result.ma_slope * 100:+.2f}%"
         print(f"{rank:>4}  {result.symbol:10s} {str(result.exchange or '—'):6s} "
-              f"{str(result.stage or '—'):8s} {_fmt(result.price):>10s} "
+              f"{str(result.stage or '—'):8s} "
+              f"{str(result.signal or '—'):6s} {_fmt(result.price):>10s} "
               f"{change:>8s} {slope:>9s} {_fmt(result.mansfield_rs):>10s}")
 
 
@@ -142,7 +143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     summary = summarise(results)
 
     print(f"\nScanned {summary['scanned']}, errored {summary['errored']}, "
-          f"ranked {len(ranked)}")
+          f"ranked {len(ranked)}, buy signals {summary['buys']}")
     print("Stage counts: " + ", ".join(
         f"{stage}={count}" for stage, count in summary["stage_counts"].items()
     ))

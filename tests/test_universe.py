@@ -126,3 +126,30 @@ def test_parse_asx200_tables_appends_market_suffix():
     assert [row["symbol"] for row in rows] == ["BHP.AX", "CBA.AX", "CSL.AX"]
     assert rows[0]["exchange"] == "ASX"
     assert rows[1]["name"] == "Commonwealth Bank"
+
+
+def test_parse_asx_listed_skips_the_title_lines():
+    """The ASX file has a title and a blank line before its header."""
+    from data.universe import _parse_asx_listed
+
+    text = ('ASX listed companies as at Thu Dec 17\n\n'
+            'Company name,ASX code,GICS industry group\n"BHP GROUP LIMITED","BHP","Materials"\n')
+
+    assert _parse_asx_listed(text) == [
+        {"symbol": "BHP.AX", "name": "BHP GROUP LIMITED", "exchange": "ASX"}]
+    assert _parse_asx_listed("<html>error</html>") == []
+
+
+def test_is_common_stock_filters_other_securities():
+    """Funds, warrants, units, preferreds and SPACs are not company shares."""
+    from data.universe import is_common_stock
+
+    def check(name, **extra):
+        return is_common_stock({"name": name, "exchange": "NYSE", **extra})
+
+    assert check("Agilent Technologies, Inc. Common Stock")
+    assert check("Enterprise Products Partners L.P. Common Units")
+    assert not check("Kodiak AI, Inc. - Warrant")
+    assert not check("BHAV Acquisition Corp - Units")
+    assert not check("Valley National Bancorp - 5.5% Series B")
+    assert not check("Some Tracker", etf=True)

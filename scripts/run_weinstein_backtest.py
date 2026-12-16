@@ -26,7 +26,11 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(APP_ROOT / "src"))
 sys.path.insert(0, str(APP_ROOT))
 
-from data.equity_data import fetch_weekly_ohlcv  # noqa: E402
+from data.equity_data import (  # noqa: E402
+    AU_INDEX_SYMBOL,
+    US_INDEX_SYMBOL,
+    fetch_weekly_ohlcv,
+)
 from strategy.backtester import Backtester, BacktestResult  # noqa: E402
 from strategy.indicators import Indicators  # noqa: E402
 from strategy.risk import RiskManager  # noqa: E402
@@ -46,8 +50,9 @@ def parse_args(argv: List[str] = None) -> argparse.Namespace:
         description="Backtest the Weinstein stage-analysis strategy on weekly bars."
     )
     parser.add_argument("symbol", help="Ticker to backtest, e.g. AAPL or BHP.AX")
-    parser.add_argument("--index", default="^GSPC",
-                        help="Market index ticker for the stage/RS filter (default ^GSPC)")
+    parser.add_argument("--index", default=None,
+                        help="Market index ticker for the stage/RS filter "
+                             "(default ^AXJO for .AX symbols, else ^GSPC)")
     parser.add_argument("--start", default="2010-01-01", help="Inclusive start date")
     parser.add_argument("--end", default=None, help="Exclusive end date (default latest)")
     parser.add_argument("--equity", type=float, default=100000.0,
@@ -122,11 +127,8 @@ def print_stage_summary(symbol: str, bars: List[dict], index_bars: List[dict],
         index_closes = [float(bar["close"]) for bar in aligned_index]
         index_ma = Indicators.sma(index_closes, strategy.ma_period)
         index_slopes = strategy._slopes(index_ma)
-        index_stages = [
-            strategy._classify_stage(index_closes[i], index_ma[i], index_slopes[i]).value
-            if index_ma[i] is not None and index_slopes[i] is not None else None
-            for i in range(len(index_closes))
-        ]
+        labels, _ = strategy._label_stages(index_closes, index_ma, index_slopes)
+        index_stages = [stage.value if stage else None for stage in labels]
         index_counts = Counter(stage for stage in index_stages if stage)
         print("\nIndex stage distribution:")
         for stage in Stage:
@@ -193,11 +195,17 @@ def main(argv: List[str] = None) -> int:
         Process exit code.
     """
     args = parse_args(argv)
+    if args.index is None:
+        args.index = AU_INDEX_SYMBOL if args.symbol.endswith(".AX") else US_INDEX_SYMBOL
 
     bars = fetch_weekly_ohlcv(args.symbol, args.start, args.end)
     index_bars = fetch_weekly_ohlcv(args.index, args.start, args.end)
     if not bars:
         print(f"No weekly bars returned for {args.symbol}.", file=sys.stderr)
+        return 1
+    if not index_bars:
+        print(f"No weekly bars returned for index {args.index}; "
+              "refusing to run without the market filter.", file=sys.stderr)
         return 1
 
     risk_manager = RiskManager(account_balance=args.equity,

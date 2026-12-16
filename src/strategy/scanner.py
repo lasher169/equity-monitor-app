@@ -13,7 +13,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 try:
@@ -76,6 +76,12 @@ class ScanResult:
         week52_high: Highest high of the last 52 weekly bars.
         week52_low: Lowest low of the last 52 weekly bars.
         error: Failure description, or None when the scan succeeded.
+        signal: "BUY" when the latest completed week is a valid entry, "HOLD"
+            otherwise, or None when that week could not be evaluated.
+        signal_reasons: Why the strategy did or did not signal.
+        volume_multiple: Latest weekly volume versus the base average.
+        stop: Initial stop price for a BUY.
+        week_ending: Date of the weekly bar everything above refers to.
     """
 
     symbol: str
@@ -90,6 +96,11 @@ class ScanResult:
     week52_high: Optional[float] = None
     week52_low: Optional[float] = None
     error: Optional[str] = None
+    signal: Optional[str] = None
+    signal_reasons: List[str] = field(default_factory=list)
+    volume_multiple: Optional[float] = None
+    stop: Optional[float] = None
+    week_ending: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the result for logging or API output.
@@ -127,6 +138,44 @@ def _latest_indicators(signals: List[Any]) -> Dict[str, Any]:
     return signals[-1].indicators if signals else {}
 
 
+def latest_signal_fields(signals: List[Any], weekly: List[dict],
+                         index_weekly: Optional[List[dict]] = None) -> Dict[str, Any]:
+    """Describe the signal on the latest weekly bar, if it is current.
+
+    Args:
+        signals: Signals from ``evaluate_series(..., track_position=False)``.
+        weekly: The stock's weekly bars, oldest first.
+        index_weekly: The index's weekly bars, used to spot a stock whose data
+            stops before the market's.
+
+    Returns:
+        Dict with ``signal``, ``signal_reasons``, ``volume_multiple``, ``stop``
+        and ``week_ending``. ``signal`` is None when the latest week was not
+        evaluated, so an old breakout is never reported as current.
+    """
+    last = weekly[-1]["time"]
+    fields: Dict[str, Any] = {
+        "signal": None, "signal_reasons": [], "volume_multiple": None,
+        "stop": None, "week_ending": last.isoformat()[:10],
+    }
+    if index_weekly:
+        stock_week = tuple(last.isocalendar())[:2]
+        index_week = tuple(index_weekly[-1]["time"].isocalendar())[:2]
+        if stock_week != index_week:
+            fields["signal_reasons"] = ["Stock and index data end in different weeks"]
+            return fields
+    if not signals or signals[-1].timestamp != last.isoformat():
+        return fields
+
+    latest = signals[-1]
+    fields["signal"] = latest.type.value
+    fields["signal_reasons"] = list(latest.reasons)
+    fields["volume_multiple"] = latest.indicators.get("volume_multiple")
+    if latest.type.value == "BUY":
+        fields["stop"] = latest.indicators.get("stop")
+    return fields
+
+
 def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
                 strategy: Optional[WeinsteinStrategy] = None,
                 start: str = DEFAULT_START,
@@ -136,7 +185,8 @@ def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
     Args:
         symbol: Equity ticker.
         index_weekly: Weekly bars of the symbol's market index, or None to skip
-            the relative strength and market filters.
+            the relative strength and market filters. An empty list means the
+            index is unavailable and blocks every BUY.
         strategy: Strategy instance to reuse; a fresh one is built when None.
         start: Inclusive start date for the fetched history.
         cache_dir: Directory holding the OHLCV CSV cache.
@@ -151,7 +201,8 @@ def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
         if not weekly:
             return ScanResult(symbol=symbol, error="no weekly bars returned")
 
-        signals = strategy.evaluate_series(symbol, weekly, index_weekly)
+        signals = strategy.evaluate_series(symbol, weekly, index_weekly,
+                                           track_position=False)
         indicators = _latest_indicators(signals)
 
         price = float(weekly[-1]["close"])
@@ -175,6 +226,7 @@ def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
             change_pct=change_pct,
             week52_high=max(highs) if highs else None,
             week52_low=min(lows) if lows else None,
+            **latest_signal_fields(signals, weekly, index_weekly),
         )
     except Exception as exc:
         logger.warning("Scan failed for %s: %s", symbol, exc)
@@ -293,8 +345,8 @@ def scan_universe(symbols: List[dict], exchanges: Optional[List[str]] = None,
 def rank_results(results: List[ScanResult]) -> List[ScanResult]:
     """Rank scan results in Weinstein order.
 
-    Errored results are dropped, then results sort by stage (Stage 2 first,
-    then 1, 3, 4), then by Mansfield RS descending with missing values last,
+    Errored results are dropped, then current BUY signals lead, then results
+    sort by stage (Stage 2 first, then 1, 3, 4), then by Mansfield RS descending with missing values last,
     then by symbol.
 
     Args:
@@ -309,7 +361,7 @@ def rank_results(results: List[ScanResult]) -> List[ScanResult]:
             rs_key = (1, 0.0)
         else:
             rs_key = (0, -float(result.mansfield_rs))
-        return (priority, rs_key, result.symbol)
+        return (result.signal != "BUY", priority, rs_key, result.symbol)
 
     return sorted((result for result in results if not result.error), key=sort_key)
 
@@ -333,5 +385,6 @@ def summarise(results: List[ScanResult]) -> dict:
         "scanned": len(results),
         "errored": sum(1 for result in results if result.error),
         "stage_counts": stage_counts,
+        "buys": sum(1 for result in results if result.signal == "BUY"),
         "top": [result.to_dict() for result in ranked[:10]],
     }

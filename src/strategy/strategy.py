@@ -39,3 +39,23 @@ class Signal:
             "trade_plan": self.trade_plan,
             "indicators": self.indicators,
         }
+
+
+def buy_stop_fill(bar: dict, trigger: float, limit: float) -> Optional[float]:
+    """Return the price at which a buy-stop-limit order fills inside a bar.
+
+    Args:
+        bar: OHLCV bar dict in which the order is live.
+        trigger: Price that activates the order.
+        limit: Highest price the order may pay.
+
+    Returns:
+        Fill price before slippage, or None when the order does not fill.
+    """
+    open_price, high, low = float(bar["open"]), float(bar["high"]), float(bar["low"])
+    if high < trigger:
+        return None
+    if open_price <= limit:
+        return max(open_price, trigger)
+    # Gapped over the limit: fills only if the price comes back to it.
+    return limit if low <= limit else None

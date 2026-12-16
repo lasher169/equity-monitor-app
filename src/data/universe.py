@@ -33,9 +33,12 @@ NASDAQ_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.tx
 OTHER_LISTED_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
 ASX200_URL = "https://en.wikipedia.org/wiki/S%26P/ASX_200"
 
+ASX_LISTED_URL = "https://www.asx.com.au/asx/research/ASXListedCompanies.csv"
+
 NASDAQ_LISTED_CACHE = "universe_nasdaqlisted.txt"
 OTHER_LISTED_CACHE = "universe_otherlisted.txt"
 ASX200_CACHE = "universe_asx200.csv"
+ASX_LISTED_CACHE = "universe_asxlisted.csv"
 
 DEFAULT_CACHE_DIR = "data_cache"
 
@@ -51,6 +54,12 @@ NYSE_EXCHANGE_CODE = "N"
 
 #: Plain tickers, optionally suffixed with the ASX market code.
 _SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:\.AX)?$")
+
+#: Security names that are not a company's ordinary shares.
+_NON_COMMON_PATTERN = re.compile(
+    r"\b(?:warrants?|units?|rights?|preferred|preference|notes?|debentures?|"
+    r"bonds?|etf|etn|fund|acquisition corp|acquisition co|blank check)\b"
+    r"|\d%|\bspac\b", re.IGNORECASE)
 
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -170,12 +179,14 @@ def _parse_nasdaq_listed(text: str) -> List[dict]:
         if row.get("Test Issue") != "N":
             continue
         symbol = row.get("Symbol", "")
+        is_etf = row.get("ETF") == "Y"
         if not symbol:
             continue
         rows.append({
             "symbol": symbol,
             "name": row.get("Security Name", ""),
             "exchange": "NASDAQ",
+            **({"etf": True} if is_etf else {}),
         })
     return rows
 
@@ -440,6 +451,69 @@ def fetch_asx200(cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
 
     _write_asx_cache(path, rows)
     return rows
+
+
+def _parse_asx_listed(text: str) -> List[dict]:
+    """Parse the ASX listed companies CSV into universe rows.
+
+    Args:
+        text: Raw file: a title line, a blank line, then a headed CSV.
+
+    Returns:
+        Rows with ".AX" suffixes; empty when the header is missing.
+    """
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines)
+                  if line.startswith("Company name,ASX code")), None)
+    if start is None:
+        return []
+    return [{"symbol": f"{row['ASX code'].strip()}.AX",
+             "name": row["Company name"].strip(), "exchange": "ASX"}
+            for row in csv.DictReader(lines[start:]) if row.get("ASX code")]
+
+
+def fetch_asx_listed(cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+    """Return every ASX-listed company, cached for a week.
+
+    Args:
+        cache_dir: Directory holding the cache files.
+
+    Returns:
+        Rows of {"symbol", "name", "exchange": "ASX"}; empty when the download
+        fails and no cache exists.
+    """
+    path = _cache_path(cache_dir, ASX_LISTED_CACHE)
+    if not _cache_is_fresh(path):
+        try:
+            text = _download_text(ASX_LISTED_URL)
+            if _parse_asx_listed(text):
+                _write_text(path, text)
+        except Exception as exc:
+            logger.warning("ASX listed download failed (%s); falling back to cache", exc)
+    if not os.path.exists(path):
+        return []
+    return _sanitise_symbols(_parse_asx_listed(_read_text(path)), "ASX")
+
+
+def is_common_stock(row: dict) -> bool:
+    """Report whether a universe row looks like a company's ordinary shares.
+
+    Args:
+        row: Universe row with ``name`` and ``exchange``.
+
+    Returns:
+        False for ETFs, warrants, units, rights, preferreds, notes and SPACs,
+        judged by name.
+    """
+    # Trust units can be ordinary equity on the ASX, and its list holds
+    # companies only, so the name filter applies to the US lists.
+    if row.get("exchange") == "ASX":
+        return True
+    if row.get("etf"):
+        return False
+    # A partnership's common units are its ordinary shares.
+    name = re.sub(r"\bcommon units?\b", "", row.get("name") or "", flags=re.IGNORECASE)
+    return not _NON_COMMON_PATTERN.search(name)
 
 
 def get_universe(exchanges: Optional[List[str]] = None,

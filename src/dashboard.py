@@ -24,7 +24,7 @@ from data.equity_data import (
     fetch_weekly_ohlcv,
 )
 from data.universe import get_universe
-from strategy.scanner import rank_results, scan_universe
+from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env"))
@@ -184,21 +184,23 @@ def _latest_indicators(product_id: str, bars: List[dict],
     Args:
         product_id: Ticker being evaluated.
         bars: Weekly OHLCV bar dicts, oldest first.
-        index_bars: Optional weekly bars for the symbol's market index.
+        index_bars: Weekly bars for the symbol's market index; None for no
+            filter, an empty list when the index is unavailable.
 
     Returns:
         The indicators of the last signal that carries a stage, falling back to
-        the last signal's indicators, or an empty dict when there is no signal.
+        the last signal's indicators, merged with the latest signal fields. An
+        empty dict when there is no signal.
     """
     if not bars:
         return {}
-    signals = WeinsteinStrategy().evaluate_series(product_id, bars, index_bars)
+    signals = WeinsteinStrategy().evaluate_series(product_id, bars, index_bars,
+                                                  track_position=False)
     if not signals:
         return {}
-    for signal in reversed(signals):
-        if "stage" in signal.indicators:
-            return signal.indicators
-    return signals[-1].indicators
+    indicators = next((signal.indicators for signal in reversed(signals)
+                       if "stage" in signal.indicators), signals[-1].indicators)
+    return {**indicators, **latest_signal_fields(signals, bars, index_bars)}
 
 
 def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
@@ -226,6 +228,10 @@ def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
         "mansfield_rs": None,
         "week52_high": None,
         "week52_low": None,
+        "signal": None,
+        "signal_reasons": [],
+        "stop": None,
+        "week_ending": None,
     }
 
     if daily:
@@ -255,6 +261,10 @@ def _build_symbol_entry(symbol: str, daily: List[dict], weekly: List[dict],
     entry["ma30w"] = indicators.get("ma")
     entry["ma_slope"] = indicators.get("ma_slope")
     entry["mansfield_rs"] = indicators.get("mansfield_rs")
+    entry["signal"] = indicators.get("signal")
+    entry["signal_reasons"] = indicators.get("signal_reasons", [])
+    entry["stop"] = indicators.get("stop")
+    entry["week_ending"] = indicators.get("week_ending")
     return entry
 
 
@@ -347,7 +357,7 @@ def _do_refresh(start: str) -> None:
             daily = fetch_daily_ohlcv(symbol, start)
             weekly = fetch_weekly_ohlcv(symbol, start)
             entry = _build_symbol_entry(
-                symbol, daily, weekly, index_weekly.get(_index_symbol_for(symbol)) or None
+                symbol, daily, weekly, index_weekly.get(_index_symbol_for(symbol), [])
             )
         except Exception as exc:
             logger.warning("Failed to refresh %s: %s", symbol, exc)

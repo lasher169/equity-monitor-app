@@ -18,11 +18,12 @@ class _StubStrategy:
         self.indicators = indicators
         self.calls = []
 
-    def evaluate_series(self, product_id, bars, index_bars=None):
+    def evaluate_series(self, product_id, bars, index_bars=None, track_position=True):
         self.calls.append({
             "product_id": product_id,
             "bars": len(bars),
             "index_bars": index_bars,
+            "track_position": track_position,
         })
         return [Signal(
             product_id=product_id,
@@ -75,7 +76,8 @@ def test_scan_symbol_populates_indicators_and_price_readout(monkeypatch):
     assert result.week52_high == pytest.approx(129.5 * 1.02)
     assert result.week52_low == pytest.approx(104.0 * 0.98)
     assert result.error is None
-    assert strategy.calls == [{"product_id": "AAPL", "bars": 60, "index_bars": index_bars}]
+    assert strategy.calls == [{"product_id": "AAPL", "bars": 60, "index_bars": index_bars,
+                               "track_position": False}]
 
 
 def test_scan_symbol_returns_error_instead_of_raising(monkeypatch):
@@ -182,3 +184,42 @@ def test_scan_universe_filters_limits_and_reports_progress(monkeypatch):
     assert results[0].name == "Apple"
     assert results[0].exchange == "NASDAQ"
     assert seen == [(1, 1, "AAPL")]
+
+
+def _signal(signal_type, bar):
+    """Build a signal stamped with a bar's date."""
+    return Signal(product_id="X", type=signal_type, price=1.0,
+                  timestamp=bar["time"].isoformat(), reasons=["why"],
+                  indicators={"stop": 90.0, "volume_multiple": 2.5})
+
+
+def test_latest_signal_fields_reports_a_current_buy():
+    """A BUY on the latest week carries its stop, volume and reasons."""
+    bars = _weekly_bars()
+
+    fields = scanner.latest_signal_fields([_signal(SignalType.BUY, bars[-1])], bars, bars)
+
+    assert fields == {"signal": "BUY", "signal_reasons": ["why"], "volume_multiple": 2.5,
+                      "stop": 90.0, "week_ending": bars[-1]["time"].isoformat()}
+
+
+def test_latest_signal_fields_ignores_out_of_date_buys():
+    """An old signal, or a stock that stopped trading, is never a current BUY."""
+    bars = _weekly_bars()
+
+    old = scanner.latest_signal_fields([_signal(SignalType.BUY, bars[-2])], bars, bars)
+    halted = scanner.latest_signal_fields(
+        [_signal(SignalType.BUY, bars[-2])], bars[:-1], bars)
+
+    assert old["signal"] is None
+    assert halted["signal"] is None
+
+
+def test_rank_results_puts_buys_first():
+    """A current BUY outranks a stronger Stage 2 stock without one."""
+    ranked = rank_results([
+        ScanResult(symbol="EXT", stage="STAGE_2", mansfield_rs=90.0, signal="HOLD"),
+        ScanResult(symbol="BUY", stage="STAGE_2", mansfield_rs=5.0, signal="BUY"),
+    ])
+
+    assert [result.symbol for result in ranked] == ["BUY", "EXT"]
