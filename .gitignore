@@ -1,5 +1,6 @@
 .venv/
 *.log
+*.log.*
 data_cache/
 .ai/
 

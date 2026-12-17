@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import threading
 from datetime import date, datetime, timedelta
 from typing import Any, List, Optional
 from zoneinfo import ZoneInfo
@@ -31,6 +32,10 @@ DEFAULT_CACHE_DIR = "data_cache"
 # (explicit end date) are immutable and always reused as-is.
 CACHE_STALENESS_NOTE = "latest-range caches are refetched when the last bar is stale"
 CACHE_MAX_AGE_DAYS = int(os.getenv("CACHE_MAX_AGE_DAYS", "4"))
+
+# yfinance shares global state between calls: overlapping downloads return the
+# same frame for different tickers (seen with 1.2.0). Every download holds this.
+DOWNLOAD_LOCK = threading.Lock()
 
 BAR_FIELDS = ("time", "open", "high", "low", "close", "volume")
 
@@ -196,7 +201,9 @@ def _write_cached_bars(path: str, bars: List[dict]) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", newline="", encoding="utf-8") as handle:
+    # Written aside then swapped in, so a concurrent reader never sees half a file.
+    partial = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(partial, "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(BAR_FIELDS))
         writer.writeheader()
         for bar in bars:
@@ -208,6 +215,7 @@ def _write_cached_bars(path: str, bars: List[dict]) -> None:
                 "close": bar["close"],
                 "volume": bar["volume"],
             })
+    os.replace(partial, path)
 
 
 def _cache_is_stale(bars: List[dict], max_age_days: int = None) -> bool:
@@ -243,6 +251,15 @@ def _week_settled(day: datetime) -> datetime:
     return day + timedelta(days=4 - day.weekday(), hours=18)
 
 
+def _missed_weekly_close(symbol: str, path: str) -> bool:
+    """Report whether a cache file was written before the last weekly close."""
+    now = _exchange_time(symbol)
+    settled = _week_settled(datetime(now.year, now.month, now.day))
+    if settled > now:
+        settled -= timedelta(days=7)
+    return _exchange_time(symbol, os.path.getmtime(path)) < settled
+
+
 def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
                       cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
     """Fetch daily OHLCV bars for a symbol, using the CSV cache when present.
@@ -262,26 +279,23 @@ def fetch_daily_ohlcv(symbol: str, start: str, end: Optional[str] = None,
     cached: List[dict] = []
     if os.path.exists(path):
         cached = _load_cached_bars(path)
-        now = _exchange_time(symbol)
-        settled = _week_settled(datetime(now.year, now.month, now.day))
-        if settled > now:
-            settled -= timedelta(days=7)
-        missed_close = _exchange_time(symbol, os.path.getmtime(path)) < settled
         if cached and (end is not None
-                       or not (missed_close or _cache_is_stale(cached))):
+                       or not (_missed_weekly_close(symbol, path)
+                               or _cache_is_stale(cached))):
             return cached
 
     import yfinance as yf
 
-    frame = yf.download(
-        symbol,
-        start=start,
-        end=end,
-        interval="1d",
-        auto_adjust=True,
-        actions=False,
-        progress=False,
-    )
+    with DOWNLOAD_LOCK:
+        frame = yf.download(
+            symbol,
+            start=start,
+            end=end,
+            interval="1d",
+            auto_adjust=True,
+            actions=False,
+            progress=False,
+        )
     bars = _frame_to_bars(frame)
     if bars:
         _write_cached_bars(path, bars)
@@ -304,6 +318,26 @@ def fetch_weekly_ohlcv(symbol: str, start: str, end: Optional[str] = None,
         bars. A week still in progress when the data was fetched is dropped.
     """
     daily = fetch_daily_ohlcv(symbol, start, end, cache_dir)
+    return _completed_weeks(symbol, daily, start, end, cache_dir)
+
+
+def load_daily_ohlcv(symbol: str, start: str,
+                     cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+    """Read cached daily bars without ever downloading; empty when not cached."""
+    path = _cache_path(symbol, start, None, cache_dir)
+    return _load_cached_bars(path) if os.path.exists(path) else []
+
+
+def load_weekly_ohlcv(symbol: str, start: str,
+                      cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+    """Like ``fetch_weekly_ohlcv``, but only from the cache."""
+    daily = load_daily_ohlcv(symbol, start, cache_dir)
+    return _completed_weeks(symbol, daily, start, None, cache_dir)
+
+
+def _completed_weeks(symbol: str, daily: List[dict], start: str,
+                     end: Optional[str], cache_dir: str) -> List[dict]:
+    """Resample daily bars to weeks, dropping any week still in progress."""
     weekly = resample_daily_to_weekly(daily)
 
     # Judge completeness by when the data was FETCHED, not by today's date: a

@@ -82,7 +82,8 @@ class WeinsteinStrategy:
                  max_stop_pct: float = 0.15,
                  min_base_weeks: int = 5,
                  max_base_depth: float = 0.5,
-                 entry_mode: str = "close"):
+                 entry_mode: str = "close",
+                 score_trend: bool = True):
         """Initialize the Weinstein strategy.
 
         Args:
@@ -125,7 +126,11 @@ class WeinsteinStrategy:
                 in the trade plan) that is live for the following week. Volume
                 is only known afterwards, so a fill on weak volume is sold
                 (default "close").
+            score_trend: Attach the display-only trend score to each bar. No
+                rule uses it and it is slow, so full-market scans turn it off
+                (default True).
         """
+        self.score_trend = score_trend
         if entry_mode not in ("close", "buy_stop"):
             raise ValueError(f"Unknown entry_mode: {entry_mode}")
         self.entry_mode = entry_mode
@@ -305,8 +310,10 @@ class WeinsteinStrategy:
         order: Optional[Dict[str, Any]] = None
 
         for i in range(n):
-            trend_score = self.trend_tracker.compute_trend_score(closes[:i + 1], volumes[:i + 1])
-            indicators: Dict[str, Any] = {"trend_score": trend_score}
+            indicators: Dict[str, Any] = {}
+            if self.score_trend:
+                indicators["trend_score"] = self.trend_tracker.compute_trend_score(
+                    closes[:i + 1], volumes[:i + 1])
             timestamp = self._timestamp(stock_bars[i])
 
             rs_missing = mansfield is not None and mansfield[i] is None

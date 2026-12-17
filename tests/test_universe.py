@@ -43,6 +43,18 @@ def test_parse_other_listed_filters_exchange_etf_and_test_issue():
     assert rows[0]["name"] == "Keep NYSE Corp Common Stock"
 
 
+def test_share_classes_use_yahoo_symbols():
+    """BRK.B becomes BRK-B; units, warrants and preferreds are still dropped."""
+    text = "\n".join(
+        ["ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol"]
+        + [f"{symbol}|Some Corp|N|X|N|100|N|X" for symbol in ("BRK.B", "AAC.U", "AAC.W", "ABR$D")]
+        + ["File Creation Time: 1215202621:31|||||||"])
+
+    rows = universe._sanitise_symbols(universe._parse_other_listed(text))
+
+    assert [row["symbol"] for row in rows] == ["BRK-B"]
+
+
 def test_sanitise_symbols_drops_punctuated_tickers():
     """Warrants, units and index tickers are dropped; ASX codes are kept."""
     rows = [
