@@ -195,3 +195,38 @@ def test_real_companies_survive_the_name_filter(name):
 def test_shells_funds_and_repackaged_debt_are_dropped(name):
     """Listed as shares, but not operating companies."""
     assert not universe.is_common_stock({"name": name, "exchange": "NYSE"})
+
+
+def _asx(*codes):
+    return "ASX listed companies\n\nCompany name,ASX code,GICS industry group\n" + "".join(
+        f'"{code} LTD","{code}","Materials"\n' for code in codes)
+
+
+def _refresh_asx(tmp_path, monkeypatch, download):
+    """Refresh over a recent saved list of C0 to C19 and return the symbols."""
+    (tmp_path / universe.ASX_LISTED_CACHE).write_text(_asx(*(f"C{i}" for i in range(20))))
+    monkeypatch.setattr(universe, "_download_text", download)
+    universe.refresh_listings(["asx"], str(tmp_path))
+    return [row["symbol"] for row in universe.fetch_asx_listed(str(tmp_path))]
+
+
+def test_refresh_drops_delisted_and_adds_new_companies(tmp_path, monkeypatch):
+    current = [f"C{i}" for i in range(1, 20)] + ["NEW"]
+    logged = []
+    monkeypatch.setattr(universe.logger, "info", lambda text, *args: logged.append(text % args))
+
+    symbols = _refresh_asx(tmp_path, monkeypatch, lambda url: _asx(*current))
+
+    assert symbols == [f"{code}.AX" for code in current]
+    assert "ASX removed: C0.AX" in logged and "ASX added: NEW.AX" in logged
+
+
+@pytest.mark.parametrize("text", [_asx("C1", "C2"), "<html>Busy</html>", None])
+def test_refresh_keeps_the_saved_list_when_the_download_is_bad(tmp_path, monkeypatch, text):
+    """A cut-off file must not look like thousands of delistings."""
+    def download(url):
+        if text is None:
+            raise OSError("offline")
+        return text
+
+    assert len(_refresh_asx(tmp_path, monkeypatch, download)) == 20

@@ -23,6 +23,7 @@ sys.path.insert(0, str(APP_ROOT / "src"))
 
 from data.bulk import get_companies, update_cache  # noqa: E402
 from data.equity_data import AU_INDEX_SYMBOL, US_INDEX_SYMBOL  # noqa: E402
+from data.universe import refresh_listings  # noqa: E402
 
 
 def main() -> int:
@@ -33,6 +34,7 @@ def main() -> int:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="  %(message)s")
 
+    refresh_listings(cache_dir=args.cache)
     rows = get_companies(cache_dir=args.cache)[:args.limit]
     with open(os.path.join(args.cache, "universe_companies.json"), "w",
               encoding="utf-8") as handle:

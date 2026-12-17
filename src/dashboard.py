@@ -21,6 +21,7 @@ from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, update_cache
 from data import ibkr_flex
 from data.signal_history import save_week
+from data.universe import refresh_listings
 from data.equity_data import (
     AU_INDEX_SYMBOL,
     US_INDEX_SYMBOL,
@@ -376,14 +377,17 @@ def _scan_cached(companies: List[dict]) -> None:
 
 
 def _refresh_market_scan() -> None:
-    """Scan what is cached, download what is missing or old, then scan again.
+    """Update the ticker lists, scan what is cached, download prices, scan again.
 
+    Companies no longer listed drop out before any price is downloaded.
     Failures are logged and leave the previous results in place.
     """
     if not _scan_lock.acquire(blocking=False):
         return
     try:
         exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        _set_scan_status("Checking ticker lists")
+        refresh_listings(exchanges)
         companies = get_companies(exchanges)
         if not _watch_all():
             companies = companies[:int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))]
