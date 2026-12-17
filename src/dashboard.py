@@ -415,13 +415,14 @@ def _refresh_market_scan() -> None:
 
 
 def _update_removals() -> None:
-    """Record companies gone since the saved weekly results, then find news."""
+    """Record companies gone since the saved weekly results, then find out why."""
     cache_dir = str(SCAN_RESULTS_FILE.parent)
     try:
         exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
         found = removals.backfill(listed_symbols(exchanges, cache_dir), cache_dir)
         if found:
             logger.info("Found %d companies that left the lists before they were tracked", found)
+        removals.update_official(cache_dir)
         removals.update_news(cache_dir)
     except Exception as exc:
         logger.warning("Removed tickers not updated: %s", exc)
