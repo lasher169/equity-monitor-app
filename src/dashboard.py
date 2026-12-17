@@ -42,7 +42,10 @@ app = Flask(__name__, template_folder='templates', static_folder='static')
 # dashboard is same-origin behind nginx, so wildcard CORS is unnecessary.
 _CORS_ORIGINS = [o.strip() for o in os.getenv("DASHBOARD_CORS_ORIGINS", "").split(",") if o.strip()]
 CORS(app, origins=_CORS_ORIGINS)
-socketio = SocketIO(app, cors_allowed_origins=_CORS_ORIGINS, async_mode="threading")
+# Waitress cannot hand a connection over to a WebSocket, so live updates use
+# ordinary requests (long polling) and never try to upgrade.
+socketio = SocketIO(app, cors_allowed_origins=_CORS_ORIGINS, async_mode="threading",
+                    transports=["polling"], allow_upgrades=False)
 
 logger = get_logger("dashboard")
 
