@@ -10,7 +10,6 @@ the scan.
 
 from __future__ import annotations
 
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
@@ -21,6 +20,7 @@ try:
         AU_INDEX_SYMBOL,
         US_INDEX_SYMBOL,
         fetch_weekly_ohlcv,
+        load_weekly_ohlcv,
     )
     from logger import get_logger
     from strategy.weinstein import WeinsteinStrategy
@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - used when imported from the repo root
         AU_INDEX_SYMBOL,
         US_INDEX_SYMBOL,
         fetch_weekly_ohlcv,
+        load_weekly_ohlcv,
     )
     from src.logger import get_logger
     from src.strategy.weinstein import WeinsteinStrategy
@@ -50,13 +51,6 @@ STAGE_PRIORITY = {
 UNKNOWN_STAGE_PRIORITY = len(STAGE_PRIORITY)
 
 STAGE_NAMES = ("STAGE_1", "STAGE_2", "STAGE_3", "STAGE_4")
-
-# yfinance's download path shares global session state: two overlapping
-# downloads return the same frame for different tickers (verified against
-# yfinance 1.2.0, where 8 concurrent fetches all came back with one symbol's
-# series). The network fetch is therefore serialised, while the strategy
-# evaluation still runs across the worker pool.
-_FETCH_LOCK = threading.Lock()
 
 
 @dataclass
@@ -82,6 +76,7 @@ class ScanResult:
         volume_multiple: Latest weekly volume versus the base average.
         stop: Initial stop price for a BUY.
         week_ending: Date of the weekly bar everything above refers to.
+        turnover: Average value traded per week over the last 20 weeks.
     """
 
     symbol: str
@@ -101,6 +96,7 @@ class ScanResult:
     volume_multiple: Optional[float] = None
     stop: Optional[float] = None
     week_ending: Optional[str] = None
+    turnover: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the result for logging or API output.
@@ -179,7 +175,8 @@ def latest_signal_fields(signals: List[Any], weekly: List[dict],
 def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
                 strategy: Optional[WeinsteinStrategy] = None,
                 start: str = DEFAULT_START,
-                cache_dir: str = DEFAULT_CACHE_DIR) -> ScanResult:
+                cache_dir: str = DEFAULT_CACHE_DIR,
+                cached_only: bool = False) -> ScanResult:
     """Scan one symbol and return its stage, relative strength and price readout.
 
     Args:
@@ -190,14 +187,15 @@ def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
         strategy: Strategy instance to reuse; a fresh one is built when None.
         start: Inclusive start date for the fetched history.
         cache_dir: Directory holding the OHLCV CSV cache.
+        cached_only: Never download; judge whatever is in the cache.
 
     Returns:
         A ScanResult; failures are reported through ``error`` and never raised.
     """
-    strategy = strategy or WeinsteinStrategy()
+    strategy = strategy or WeinsteinStrategy(score_trend=False)
+    read = load_weekly_ohlcv if cached_only else fetch_weekly_ohlcv
     try:
-        with _FETCH_LOCK:
-            weekly = fetch_weekly_ohlcv(symbol, start, cache_dir=cache_dir)
+        weekly = read(symbol, start, cache_dir=cache_dir)
         if not weekly:
             return ScanResult(symbol=symbol, error="no weekly bars returned")
 
@@ -226,6 +224,8 @@ def scan_symbol(symbol: str, index_weekly: Optional[List[dict]],
             change_pct=change_pct,
             week52_high=max(highs) if highs else None,
             week52_low=min(lows) if lows else None,
+            turnover=sum(float(bar["close"]) * float(bar["volume"])
+                         for bar in weekly[-20:]) / len(weekly[-20:]),
             **latest_signal_fields(signals, weekly, index_weekly),
         )
     except Exception as exc:
@@ -252,8 +252,8 @@ def scan_universe(symbols: List[dict], exchanges: Optional[List[str]] = None,
                   limit: Optional[int] = None,
                   start: str = DEFAULT_START,
                   cache_dir: str = DEFAULT_CACHE_DIR,
-                  progress: Optional[Callable[[int, int, str], None]] = None
-                  ) -> List[ScanResult]:
+                  progress: Optional[Callable[[int, int, str], None]] = None,
+                  cached_only: bool = False) -> List[ScanResult]:
     """Scan a universe of symbols in parallel.
 
     The US and Australian index series are fetched once, then each symbol is
@@ -268,6 +268,7 @@ def scan_universe(symbols: List[dict], exchanges: Optional[List[str]] = None,
         start: Inclusive start date for the fetched history.
         cache_dir: Directory holding the OHLCV CSV cache.
         progress: Optional callable(done, total, symbol) invoked per completion.
+        cached_only: Never download stocks; judge whatever is in the cache.
 
     Returns:
         ScanResult per scanned symbol, in completion order.
@@ -310,6 +311,7 @@ def scan_universe(symbols: List[dict], exchanges: Optional[List[str]] = None,
                 None,
                 start,
                 cache_dir,
+                cached_only,
             ): row
             for row in selected
         }

@@ -52,8 +52,13 @@ EXCHANGE_ORDER = ("NASDAQ", "NYSE", "ASX")
 #: Z=BATS, V=IEX are all excluded).
 NYSE_EXCHANGE_CODE = "N"
 
-#: Plain tickers, optionally suffixed with the ASX market code.
-_SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:\.AX)?$")
+#: Plain tickers, optionally suffixed with the ASX market code or, the way
+#: Yahoo writes it, a share class (BRK-B).
+_SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9]+(?:\.AX|-[A-Z])?$")
+
+#: A share class in the NYSE list (BRK.B). U, W and R mark units, warrants and
+#: rights instead.
+_SHARE_CLASS_PATTERN = re.compile(r"^([A-Z]+)\.([A-QSTVX-Z])$")
 
 #: Security names that are not a company's ordinary shares.
 _NON_COMMON_PATTERN = re.compile(
@@ -207,7 +212,7 @@ def _parse_other_listed(text: str) -> List[dict]:
             continue
         if row.get("Test Issue") != "N" or row.get("ETF") != "N":
             continue
-        symbol = row.get("ACT Symbol", "")
+        symbol = _SHARE_CLASS_PATTERN.sub(r"\1-\2", row.get("ACT Symbol", ""))
         if not symbol:
             continue
         rows.append({

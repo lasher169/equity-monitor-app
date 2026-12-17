@@ -17,13 +17,14 @@ from collections import defaultdict, deque
 from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
+from data.bulk import START as HISTORY_START, get_companies, update_cache
 from data.equity_data import (
     AU_INDEX_SYMBOL,
     US_INDEX_SYMBOL,
     fetch_daily_ohlcv,
     fetch_weekly_ohlcv,
+    load_daily_ohlcv,
 )
-from data.universe import get_universe
 from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
@@ -65,12 +66,16 @@ index_stages: Dict[str, Optional[str]] = {}
 lock = threading.Lock()
 
 # Watchlist of equities shown on the dashboard, comma separated in WATCHLIST.
+# WATCHLIST=ALL shows every company on SCAN_EXCHANGES instead.
 DEFAULT_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,META,BHP.AX,CBA.AX,CSL.AX"
 
-# Universe scan settings: off by default because a full scan downloads a lot
-# of history on first run.
+# Market scan settings. The scan is always on with WATCHLIST=ALL; otherwise it
+# is off by default because it downloads a lot of history on first run.
+# SCAN_LIMIT is ignored with WATCHLIST=ALL.
 DEFAULT_SCAN_ENABLED = "0"
 DEFAULT_SCAN_LIMIT = "300"
+SCAN_RESULTS_FILE = Path("data_cache") / "scan_results.json"
+MAX_PAGE_SIZE = 200
 DEFAULT_SCAN_EXCHANGES = "NASDAQ,NYSE,ASX"
 
 # How often the background thread re-runs the market data refresh.
@@ -79,6 +84,10 @@ DEFAULT_REFRESH_INTERVAL_SECONDS = 21600
 # Guards against starting more than one refresh thread.
 _refresh_thread: Optional[threading.Thread] = None
 _refreshing: bool = False
+
+# Only one market scan runs at a time; scan_status is what the page shows.
+_scan_lock = threading.Lock()
+scan_status: str = ""
 
 # Human-readable labels for the Stage enum values carried in signal indicators.
 STAGE_LABELS = {
@@ -153,13 +162,21 @@ def set_storage(storage: Storage) -> None:
     _storage = storage
 
 
+def _watch_all() -> bool:
+    """Report whether the watchlist is every listed company."""
+    return (os.getenv("WATCHLIST") or "").strip().upper() == "ALL"
+
+
 def get_watchlist() -> List[str]:
     """Read the configured watchlist of equity symbols.
 
     Returns:
         Symbols from the comma-separated WATCHLIST env var, in configured
-        order, or DEFAULT_WATCHLIST when the variable is unset or empty.
+        order, or DEFAULT_WATCHLIST when the variable is unset or empty. Empty
+        with WATCHLIST=ALL, which is served from the market scan instead.
     """
+    if _watch_all():
+        return []
     raw = os.getenv("WATCHLIST") or DEFAULT_WATCHLIST
     symbols = [symbol.strip() for symbol in raw.split(",") if symbol.strip()]
     return symbols or [s.strip() for s in DEFAULT_WATCHLIST.split(",")]
@@ -272,42 +289,82 @@ def _scan_enabled() -> bool:
     """Report whether the universe scan is switched on.
 
     Returns:
-        True when SCAN_ENABLED is set to a truthy value.
+        True with WATCHLIST=ALL or when SCAN_ENABLED is set to a truthy value.
     """
-    return os.getenv("SCAN_ENABLED", DEFAULT_SCAN_ENABLED).strip().lower() in (
+    return _watch_all() or os.getenv("SCAN_ENABLED", DEFAULT_SCAN_ENABLED).strip().lower() in (
         "1", "true", "yes", "on",
     )
 
 
-def _refresh_universe_scan(start: str) -> None:
-    """Scan the constituent universe and store the ranked results.
+def _set_scan_status(text: str) -> None:
+    """Record what the market scan is doing and tell open pages."""
+    global scan_status
+    with lock:
+        scan_status = text
+    socketio.emit('scan_status', text)
 
-    A scan failure is logged and swallowed so the watchlist refresh still
-    completes; the previous scan_results are left untouched in that case.
 
-    Args:
-        start: Inclusive start date for the fetched history.
-    """
-    if not _scan_enabled():
-        return
-
-    started = time.monotonic()
+def _load_saved_scan() -> None:
+    """Show the previous scan until a new one is ready."""
     try:
-        exchanges = [name.strip() for name in
-                     os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
-                     if name.strip()]
-        limit = int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))
-        universe = get_universe(exchanges)
-        results = scan_universe(universe, exchanges=exchanges, limit=limit, start=start)
-        ranked = [result.to_dict() for result in rank_results(results)]
-        with lock:
-            scan_results.clear()
-            scan_results.extend(ranked)
-        logger.info("Universe scan ranked %d symbols in %.1fs",
-                    len(ranked), time.monotonic() - started)
+        saved = json.loads(SCAN_RESULTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    with lock:
+        if not scan_results:
+            scan_results.extend(saved)
+    logger.info("Loaded %d saved scan results", len(saved))
+
+
+def _scan_cached(companies: List[dict]) -> None:
+    """Judge every cached company and publish the ranked results."""
+    started = time.monotonic()
+
+    def progress(done: int, total: int, _symbol: str) -> None:
+        if done % 500 == 0:
+            _set_scan_status(f"Analysing {done:,} of {total:,} companies")
+
+    results = scan_universe(companies, start=HISTORY_START, cached_only=True,
+                            progress=progress)
+    ranked = [result.to_dict() for result in rank_results(results)]
+    if not ranked:
+        return
+    with lock:
+        scan_results[:] = ranked
+    SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    partial = SCAN_RESULTS_FILE.with_suffix(".tmp")
+    partial.write_text(json.dumps(ranked), encoding="utf-8")
+    os.replace(partial, SCAN_RESULTS_FILE)
+    logger.info("Market scan ranked %d of %d companies in %.0fs",
+                len(ranked), len(companies), time.monotonic() - started)
+    socketio.emit('data', get_dashboard_data())
+
+
+def _refresh_market_scan() -> None:
+    """Scan what is cached, download what is missing or old, then scan again.
+
+    Failures are logged and leave the previous results in place.
+    """
+    if not _scan_lock.acquire(blocking=False):
+        return
+    try:
+        exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        companies = get_companies(exchanges)
+        if not _watch_all():
+            companies = companies[:int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))]
+        _set_scan_status("Analysing companies")
+        _scan_cached(companies)
+        downloaded = update_cache(
+            [US_INDEX_SYMBOL, AU_INDEX_SYMBOL] + [row["symbol"] for row in companies],
+            progress=lambda done, total: _set_scan_status(
+                f"Downloading prices: {done:,} of {total:,} companies"))
+        if downloaded:
+            _scan_cached(companies)
     except Exception as exc:
-        logger.warning("Universe scan failed after %.1fs: %s",
-                       time.monotonic() - started, exc)
+        logger.warning("Market scan failed: %s", exc)
+    finally:
+        _set_scan_status("")
+        _scan_lock.release()
 
 
 def refresh_market_data(start: str = "2010-01-01") -> None:
@@ -334,7 +391,8 @@ def refresh_market_data(start: str = "2010-01-01") -> None:
 def _do_refresh(start: str) -> None:
     """Fetch all watchlist symbols and store them in market_data."""
     symbols = get_watchlist()
-    index_symbols = sorted({_index_symbol_for(symbol) for symbol in symbols})
+    index_symbols = sorted({_index_symbol_for(symbol) for symbol in symbols}
+                           or {US_INDEX_SYMBOL, AU_INDEX_SYMBOL})
 
     index_weekly: Dict[str, List[dict]] = {}
     for index_symbol in index_symbols:
@@ -370,7 +428,10 @@ def _do_refresh(start: str) -> None:
             history.extend((bar["time"], bar["close"]) for bar in daily)
 
     logger.info("Market data refreshed for %d symbols", len(market_data))
-    _refresh_universe_scan(start)
+    if _scan_enabled():
+        # Minutes to an hour of work, so the page must not wait for it.
+        threading.Thread(target=_refresh_market_scan, daemon=True,
+                         name="market-scan").start()
 
 
 @app.teardown_appcontext
@@ -390,7 +451,8 @@ def get_dashboard_data() -> Dict[str, Any]:
 
     Returns:
         Dictionary with the watchlist symbols in configured order, the market
-        stage of each index and the ranked universe scan payload.
+        stage of each index and a summary of the market scan. The scanned
+        companies themselves are served a page at a time by /api/market.
     """
     with lock:
         symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
@@ -400,8 +462,13 @@ def get_dashboard_data() -> Dict[str, Any]:
         refreshing = _refreshing
         scan_payload = {
             "enabled": _scan_enabled(),
+            "watch_all": _watch_all(),
             "count": len(scan_results),
-            "results": [dict(result) for result in scan_results[:100]],
+            "stage2": sum(row["stage"] == "STAGE_2" for row in scan_results),
+            "buys": sum(row["signal"] == "BUY" for row in scan_results),
+            "week_ending": max((row["week_ending"] for row in scan_results
+                                if row["week_ending"]), default=None),
+            "status": scan_status,
         }
 
     # Newest bar date across the watchlist, so the UI can show data age
@@ -432,8 +499,12 @@ def get_trend_summary() -> Dict[str, Any]:
         plus an "Unknown" bucket for symbols without a stage readout.
     """
     with lock:
-        symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
-                   if symbol in market_data]
+        if _watch_all():
+            symbols = [{"product_id": row["symbol"], "stage": row["stage"]}
+                       for row in scan_results]
+        else:
+            symbols = [dict(market_data[symbol]) for symbol in get_watchlist()
+                       if symbol in market_data]
 
     summary: Dict[str, List[str]] = {label: [] for label in STAGE_LABELS.values()}
     summary["Unknown"] = []
@@ -481,17 +552,43 @@ def get_data():
     return jsonify(get_dashboard_data())
 
 
+@app.route('/api/market')
+def get_market():
+    """One page of scanned companies, best first.
+
+    Query: ``q`` (ticker or name), ``exchange``, ``stage``, ``signal``,
+    ``page`` (from 1) and ``size``.
+    """
+    query = request.args.get("q", "").strip().upper()
+    wanted = {key: request.args.get(key, "") for key in ("exchange", "stage", "signal")}
+    size = min(MAX_PAGE_SIZE, max(1, request.args.get("size", 50, type=int)))
+    with lock:
+        rows = list(scan_results)
+    rows = [row for row in rows
+            if all(not value or row.get(key) == value for key, value in wanted.items())
+            and (not query or query in row["symbol"].upper()
+                 or query in (row.get("name") or "").upper())]
+    pages = max(1, -(-len(rows) // size))
+    page = min(pages, max(1, request.args.get("page", 1, type=int)))
+    return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
+                    "rows": rows[(page - 1) * size:page * size]})
+
+
 @app.route('/api/symbol/<product_id>')
 def get_symbol(product_id):
     """API endpoint for specific symbol details."""
     with lock:
         sym = market_data.get(product_id)
-    
+        history = list(price_history[product_id]) if sym else []
+        if not sym:
+            sym = next((row for row in scan_results if row["symbol"] == product_id), None)
+
     if not sym:
         return jsonify({'error': 'Symbol not found'}), 404
-    
-    with lock:
-        history = list(price_history[product_id])
+
+    if not history:
+        history = [(bar["time"], bar["close"])
+                   for bar in load_daily_ohlcv(product_id, HISTORY_START)]
     prices = [(t.isoformat(), p) for t, p in _downsample(history, MAX_CHART_POINTS)]
     
     return jsonify({
@@ -545,6 +642,9 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
         set_storage(storage)
     host = host or os.getenv("DASHBOARD_HOST", "127.0.0.1")
     port = port or int(os.getenv("DASHBOARD_PORT", "3001"))
+
+    if _scan_enabled():
+        _load_saved_scan()
 
     # Populate the dashboard before serving so the first request already has
     # prices. A network failure must not stop the server from starting.

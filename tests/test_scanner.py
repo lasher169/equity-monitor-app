@@ -164,7 +164,7 @@ def test_scan_universe_filters_limits_and_reports_progress(monkeypatch):
     monkeypatch.setattr(
         scanner, "scan_symbol",
         lambda symbol, index_weekly, strategy=None, start="2010-01-01",
-        cache_dir="data_cache": ScanResult(symbol=symbol, stage="STAGE_2"),
+        cache_dir="data_cache", cached_only=False: ScanResult(symbol=symbol, stage="STAGE_2"),
     )
 
     universe = [
