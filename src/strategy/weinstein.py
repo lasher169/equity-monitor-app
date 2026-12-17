@@ -828,6 +828,22 @@ class WeinsteinStrategy:
             return ma[i] * (1.0 - self.TRAIL_MA_BUFFER)
         return min(lows[i - self.trail_lookback:i])
 
+    def trailing_stop(self, bars: List[dict]) -> Optional[float]:
+        """Return the trailing stop the latest weekly bar calls for.
+
+        Args:
+            bars: Weekly OHLCV bars, oldest first.
+
+        Returns:
+            Stop price before ratcheting, or None without enough history.
+        """
+        ma = Indicators.sma([float(bar["close"]) for bar in bars], self.ma_period)
+        slopes = self._slopes(ma)
+        if not slopes or slopes[-1] is None:
+            return None
+        return self._trail_candidate(len(bars) - 1, [float(bar["low"]) for bar in bars],
+                                     ma, slopes)
+
     def _min_history(self, has_index: bool) -> int:
         """Resolve the minimum bars required before signaling.
 

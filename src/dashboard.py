@@ -1,10 +1,11 @@
 """Live dashboard server for equity price monitoring with real-time updates."""
 
+import hmac
 import os
 import logging
 from decimal import Decimal
 from pathlib import Path
-from flask import Flask, render_template, jsonify, request
+from flask import Flask, Response, render_template, jsonify, request
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 import datetime as _dt
@@ -18,6 +19,7 @@ from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, update_cache
+from data import ibkr_flex
 from data.signal_history import save_week
 from data.equity_data import (
     AU_INDEX_SYMBOL,
@@ -26,6 +28,7 @@ from data.equity_data import (
     fetch_weekly_ohlcv,
     load_daily_ohlcv,
 )
+from strategy.holdings import review_holdings
 from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
@@ -86,6 +89,10 @@ DEFAULT_REFRESH_INTERVAL_SECONDS = 21600
 _refresh_thread: Optional[threading.Thread] = None
 _refreshing: bool = False
 
+# Holdings read from IBKR. Kept in memory and served only by /api/holdings.
+holdings_state: Dict[str, Any] = {"rows": [], "error": None, "as_of": None}
+_holdings_lock = threading.Lock()
+
 # Only one market scan runs at a time; scan_status is what the page shows.
 _scan_lock = threading.Lock()
 scan_status: str = ""
@@ -104,6 +111,24 @@ _storage: Optional[Storage] = None
 # Maximum number of points returned to the chart (downsampled) to keep
 # rendering fast even with a full 24h of high-frequency ticks.
 MAX_CHART_POINTS = 1000
+
+
+def _authorised() -> bool:
+    """Check the request's password; always true when none is configured."""
+    password = os.getenv("DASHBOARD_PASSWORD")
+    if not password:
+        return True
+    given = request.authorization.password if request.authorization else None
+    return given is not None and hmac.compare_digest(given.encode(), password.encode())
+
+
+@app.before_request
+def _require_password():
+    """Ask for DASHBOARD_PASSWORD on every page and API call when it is set."""
+    if not _authorised():
+        return Response("Password required", 401,
+                        {"WWW-Authenticate": 'Basic realm="Equity Monitor", charset="UTF-8"'})
+    return None
 
 
 def _serialize_for_json(obj: Any) -> Any:
@@ -377,6 +402,38 @@ def _refresh_market_scan() -> None:
         _scan_lock.release()
 
 
+def _holdings_enabled() -> bool:
+    """Holdings need IBKR settings and a password protecting the page."""
+    return ibkr_flex.configured() and bool(os.getenv("DASHBOARD_PASSWORD"))
+
+
+def _refresh_holdings() -> None:
+    """Read holdings from IBKR and judge them; keep the old ones on failure."""
+    if not _holdings_lock.acquire(blocking=False):
+        return
+    try:
+        root = ibkr_flex.fetch_statement(os.environ["IBKR_FLEX_TOKEN"],
+                                         os.environ["IBKR_FLEX_QUERY_ID"])
+        holdings = ibkr_flex.parse_holdings(root)
+        rows = review_holdings(holdings)
+        statement = root.find(".//FlexStatement")
+        as_of = statement.get("toDate") if statement is not None else None
+        with lock:
+            holdings_state.update(rows=rows, error=None, as_of=as_of)
+        logger.info("Holdings refreshed from IBKR")
+    except ibkr_flex.FlexError as exc:
+        logger.warning("Holdings not refreshed: %s", exc)
+        with lock:
+            holdings_state["error"] = str(exc)
+    except Exception as exc:
+        # The details could include holdings, so only the type is logged.
+        logger.warning("Holdings not refreshed: %s", type(exc).__name__)
+        with lock:
+            holdings_state["error"] = "Holdings could not be processed"
+    finally:
+        _holdings_lock.release()
+
+
 def refresh_market_data(start: str = "2010-01-01") -> None:
     """Populate market_data and price_history from the equity data layer.
 
@@ -438,6 +495,8 @@ def _do_refresh(start: str) -> None:
             history.extend((bar["time"], bar["close"]) for bar in daily)
 
     logger.info("Market data refreshed for %d symbols", len(market_data))
+    if _holdings_enabled():
+        threading.Thread(target=_refresh_holdings, daemon=True, name="holdings").start()
     if _scan_enabled():
         # Minutes to an hour of work, so the page must not wait for it.
         threading.Thread(target=_refresh_market_scan, daemon=True,
@@ -538,6 +597,9 @@ def trend_summary():
 @socketio.on('connect')
 def _handle_connect():
     """Send the current snapshot immediately when a browser connects."""
+    # Socket connections do not pass through before_request.
+    if not _authorised():
+        return False
     sid = request.sid
     socket_logger.info(f"client connected sid={sid}")
     try:
@@ -582,6 +644,17 @@ def get_market():
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
                     "rows": rows[(page - 1) * size:page * size]})
+
+
+@app.route('/api/holdings')
+def get_holdings():
+    """Holdings with stage, stop and action. Never sent over the socket."""
+    if not ibkr_flex.configured():
+        return jsonify({"status": "off"})
+    if not _holdings_enabled():
+        return jsonify({"status": "needs_password"})
+    with lock:
+        return jsonify({"status": "on", **holdings_state})
 
 
 @app.route('/api/symbol/<product_id>')
@@ -658,6 +731,8 @@ def run_dashboard(host: str = None, port: int = None, debug: bool = False,
 
     # Populate the dashboard before serving so the first request already has
     # prices. A network failure must not stop the server from starting.
+    if ibkr_flex.configured() and not _holdings_enabled():
+        logger.warning("IBKR holdings are off until DASHBOARD_PASSWORD is set")
     logger.info("Loading prices; the page opens once this finishes")
     try:
         refresh_market_data()
