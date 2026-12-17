@@ -133,3 +133,72 @@ def test_news_lookups_stop_when_google_does_not_answer(cache):
     assert removals.update_news(str(cache), down, sleep=lambda s: None) == 0
     assert len(calls) == 3
     assert all(item["news_checks"] == 0 for item in removals.load(str(cache)))
+
+
+CODE_CHANGES = """<div class="cmp-tabs__tabpanel" data-cmp-data-layer="{&#34;x&#34;:{&#34;dc:title&#34;:&#34;2026&#34;}}">
+<table><thead><tr><th>As of *</th><th>Old details</th><th></th><th>New details</th><th></th></tr></thead>
+<tbody><tr><td>18-Dec</td><td>AUZ</td><td>Australian Mines Limited</td><td>FSD</td><td>First Scandium Limited</td></tr>
+<tr><td>8-Dec</td><td>DAF</td><td>Discovery Alaska Limited</td><td>DAF</td><td>Discovery Resources Ltd</td></tr>
+<tr><td>1-Dec </td><td>AER</td><td>Aeeris Ltd</td><td>BHI</td><td>Blue Horizon Intel Ltd</td></tr></tbody></table></div>
+<div class="cmp-tabs__tabpanel" data-cmp-data-layer="{&#34;x&#34;:{&#34;dc:title&#34;:&#34;2025&#34;}}">
+<table><tbody><tr><td>3-Mar</td><td>OLD</td><td>Old Co Ltd</td><td>NEW</td><td>New Co Ltd</td></tr></tbody></table></div>"""
+
+DELISTED = json.dumps([
+    {"code": "OML", "name_full": "OOH!MEDIA LIMITED", "delisting_date": "2026-12-10",
+     "reason_delisted": "As from the close of trading on Friday, 11 December 2026 the abovementioned company will be removed"},
+    {"code": "OLD", "name_full": "OLD CO LTD", "delisting_date": "2026-06-01",
+     "reason_delisted": "Removed."},
+])
+
+
+def _official_sources(url):
+    return CODE_CHANGES if url == removals.ASX_CODE_CHANGES_URL else DELISTED
+
+
+def test_asx_code_changes_are_read_with_their_year():
+    rows = removals.parse_asx_code_changes(CODE_CHANGES)
+    assert rows[0] == {"date": "2026-12-18", "old": "AUZ", "old_name": "Australian Mines Limited",
+                       "new": "FSD", "new_name": "First Scandium Limited"}
+    assert [row["date"] for row in rows] == ["2026-12-18", "2026-12-08", "2026-12-01", "2025-03-03"]
+
+
+def test_official_records_replace_the_guesses_and_headlines(cache):
+    removals.record("ASX", _rows(("AUZ.AX", "AUSTRALIAN MINES LIMITED"), ("OML.AX", "OOH!MEDIA LIMITED"),
+                                 ("OLD.AX", "OLD CO LTD"), ("NONE.AX", "NO RECORD LTD")),
+                    _rows(("FSD.AX", "FIRST SCANDIUM LIMITED")), str(cache), TODAY)
+
+    assert removals.update_official(str(cache), _official_sources, TODAY) == 2
+    items = {item["symbol"]: item for item in removals.load(str(cache))}
+
+    auz = items["AUZ.AX"]["official"]
+    assert (auz["kind"], auz["new_symbol"], auz["date"]) == ("Code change", "FSD.AX", "2026-12-18")
+    assert items["AUZ.AX"]["possible_new"] == [] and items["AUZ.AX"]["news"] == []
+    oml = items["OML.AX"]["official"]
+    assert oml["kind"] == "Removed from the Official List" and oml["notice"].endswith("removed…")
+    # Codes are reused, so a record from months earlier is not this removal.
+    assert "official" not in items["OLD.AX"] and "official" not in items["NONE.AX"]
+    assert items["NONE.AX"]["possible_new"] == [{"symbol": "FSD.AX", "name": "FIRST SCANDIUM LIMITED"}]
+
+
+def test_news_is_only_looked_up_without_an_official_record(cache):
+    removals.record("ASX", _rows(("AUZ.AX", "AUSTRALIAN MINES LIMITED"), ("NONE.AX", "NO RECORD LTD")),
+                    [], str(cache), TODAY)
+    removals.update_official(str(cache), _official_sources, TODAY)
+    looked_up = []
+    removals.update_news(str(cache), lambda url: looked_up.append(url) or FEED, sleep=lambda s: None)
+    assert looked_up and all("AUZ" not in url and "AUSTRALIAN" not in url for url in looked_up)
+
+
+def test_official_search_stops_six_weeks_after_a_removal(cache):
+    removals.record("ASX", _rows(("NONE.AX", "NO RECORD LTD")), [], str(cache), TODAY)
+    calls = []
+    later = date.fromordinal(TODAY.toordinal() + removals.OFFICIAL_SEARCH_DAYS + 1)
+    removals.update_official(str(cache), lambda url: calls.append(url) or "", later)
+    assert calls == []
+
+
+def test_us_removals_are_not_sent_to_the_asx(cache):
+    removals.record("NASDAQ", [{"symbol": "GONE", "name": "Gone Inc."}], [], str(cache), TODAY)
+    calls = []
+    assert removals.update_official(str(cache), lambda url: calls.append(url) or "", TODAY) == 0
+    assert calls == []

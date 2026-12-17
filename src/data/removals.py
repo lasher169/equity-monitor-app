@@ -1,10 +1,12 @@
-"""Remember tickers that left an exchange's list, and find news about why.
+"""Remember tickers that left an exchange's list, and find out why.
 
 A ticker usually leaves because the company changed its name or code, was
 taken over, moved exchange or was delisted. Each removal is saved with how the
-company looked in the last analysis, any ticker added to the same exchange on
-the same day (often the new code), and recent headlines from Google News.
-Headlines are pointers for a person to read, not a verdict on what happened.
+company looked in the last analysis and the exchange's official record of the
+change where there is one: for the ASX, its code change list and its list of
+delisted entities. Only when no official record is found are tickers added the
+same day (often the new code) and Google News headlines kept instead; those are
+pointers for a person to read, not a verdict on what happened.
 """
 
 from __future__ import annotations
@@ -17,8 +19,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import html
 import xml.etree.ElementTree as ET
-from datetime import date
+from datetime import date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
@@ -34,6 +37,16 @@ REMOVALS_FILE = "ticker_removals.json"
 SCAN_RESULTS_FILE = "scan_results.json"
 HISTORY_DIR = "signal_history"
 NEWS_URL = "https://news.google.com/rss/search"
+ASX_CODE_CHANGES_URL = ("https://www.asx.com.au/markets/market-resources/"
+                        "asx-codes-and-descriptors/asx-code-changes")
+ASX_DELISTED_URL = "https://www.asx.com.au/asx/1/delisted-companies"
+ASX_DELISTED_PAGE = ("https://www.asx.com.au/listings/how-to-list/guides-rules-and-resources/"
+                     "delisted-entities")
+#: The official record is looked for this long after a removal, since the
+#: exchange may publish it a little later.
+OFFICIAL_SEARCH_DAYS = 42
+#: How far an official date may be from the week the ticker disappeared.
+OFFICIAL_MATCH_DAYS = 14
 #: Headlines kept per removal.
 MAX_HEADLINES = 8
 #: News is looked up when a removal is found and once more this many days
@@ -257,6 +270,8 @@ def fetch_news(item: dict, download: Callable[[str], str] = _download) -> List[d
 
 
 def _due(item: dict, now: float) -> bool:
+    if item.get("official"):
+        return False
     if item.get("news_checks", 0) == 0:
         return True
     checked = item.get("news_checked") or 0
@@ -300,6 +315,141 @@ def update_news(cache_dir: str, download: Callable[[str], str] = _download,
             item["news_checked"] = now
         _save(records, cache_dir)
     logger.info("Looked up news for %d removed tickers", len(found))
+    return len(found)
+
+
+def _cells(row: str) -> List[str]:
+    """Plain text of each cell in an HTML table row."""
+    return [re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", cell))).strip()
+            for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, flags=re.S | re.I)]
+
+
+def parse_asx_code_changes(page: str) -> List[dict]:
+    """Rows of the ASX code changes page, which has one tab per year.
+
+    Returns:
+        {"date", "old", "old_name", "new", "new_name"}; rows that cannot be
+        read are skipped.
+    """
+    changes = []
+    panels = re.split(r'(?=<div[^>]+class="cmp-tabs__tabpanel)', page)
+    for panel in panels[1:]:
+        year = re.search(r"dc:title&#34;:&#34;(\d{4})&#34;", panel) or \
+            re.search(r'dc:title":"(\d{4})"', panel)
+        if not year:
+            continue
+        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", panel, flags=re.S | re.I):
+            cells = _cells(row)
+            if len(cells) < 5 or not re.fullmatch(r"[A-Z0-9]{3,6}", cells[1]):
+                continue
+            try:
+                day = datetime.strptime(f"{cells[0]}-{year.group(1)}", "%d-%b-%Y").date()
+            except ValueError:
+                continue
+            changes.append({"date": day.isoformat(), "old": cells[1], "old_name": cells[2],
+                            "new": cells[3], "new_name": cells[4]})
+    return changes
+
+
+def parse_asx_delisted(text: str) -> List[dict]:
+    """The ASX's list of entities removed in the last six months."""
+    try:
+        rows = json.loads(text)
+    except ValueError:
+        return []
+    delisted = []
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            date.fromisoformat(row["delisting_date"])
+            delisted.append({"code": str(row["code"]).strip().upper(),
+                             "name": str(row.get("name_full", "")).strip(),
+                             "date": row["delisting_date"],
+                             "notice": " ".join(str(row.get("reason_delisted", "")).split())})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return delisted
+
+
+def _window(item: dict) -> tuple:
+    """Earliest and latest dates an official record for this removal may have."""
+    removed = date.fromisoformat(item["removed"])
+    seen = date.fromisoformat(item["last_seen"]) if item.get("last_seen") else removed
+    return (min(seen, removed) - timedelta(days=OFFICIAL_MATCH_DAYS),
+            removed + timedelta(days=OFFICIAL_MATCH_DAYS))
+
+
+def _asx_official(item: dict, changes: List[dict], delisted: List[dict]) -> Optional[dict]:
+    """The ASX's record for a removed ASX ticker, if it has one."""
+    code = item["symbol"].replace(".AX", "")
+    first, last = _window(item)
+
+    def near(text: str) -> bool:
+        return first <= date.fromisoformat(text) <= last
+
+    for change in sorted(changes, key=lambda row: row["date"], reverse=True):
+        if change["old"] == code and change["new"] != code and near(change["date"]):
+            return {"source": "ASX", "kind": "Code change", "date": change["date"],
+                    "summary": f"Changed its ASX code to {change['new']} "
+                               f"and its name to {change['new_name']}",
+                    "new_symbol": f"{change['new']}.AX", "new_name": change["new_name"],
+                    "url": ASX_CODE_CHANGES_URL}
+    for row in sorted(delisted, key=lambda row: row["date"], reverse=True):
+        if row["code"] == code and near(row["date"]):
+            notice = row["notice"]
+            if notice and not notice.endswith((".", ")", '"')):
+                notice += "…"  # the ASX cuts its notices off mid-sentence
+            return {"source": "ASX", "kind": "Removed from the Official List",
+                    "date": row["date"], "summary": "Removed from the ASX Official List",
+                    "notice": notice, "url": ASX_DELISTED_PAGE}
+    return None
+
+
+def update_official(cache_dir: str, download: Callable[[str], str] = _download,
+                    today: Optional[date] = None) -> int:
+    """Attach the exchange's official record to removals that lack one.
+
+    Once an official record is found it replaces the guessed new code and the
+    news headlines. Only ASX removals are covered so far.
+
+    Returns:
+        Number of removals given an official record.
+    """
+    day = today or date.today()
+    with _lock:
+        waiting = [item for item in load(cache_dir)
+                   if item.get("exchange") == "ASX" and not item.get("official")
+                   and (day - date.fromisoformat(item["removed"])).days <= OFFICIAL_SEARCH_DAYS]
+    if not waiting:
+        return 0
+    try:
+        changes = parse_asx_code_changes(download(ASX_CODE_CHANGES_URL))
+    except Exception as exc:
+        logger.warning("ASX code changes not read: %s", type(exc).__name__)
+        changes = []
+    try:
+        delisted = parse_asx_delisted(download(ASX_DELISTED_URL))
+    except Exception as exc:
+        logger.warning("ASX delisted list not read: %s", type(exc).__name__)
+        delisted = []
+    if not changes and not delisted:
+        return 0
+    found = {}
+    for item in waiting:
+        official = _asx_official(item, changes, delisted)
+        if official:
+            found[(item["symbol"], item["removed"])] = official
+    if not found:
+        return 0
+    with _lock:
+        records = load(cache_dir)
+        for item in records:
+            official = found.get((item["symbol"], item["removed"]))
+            if official:
+                item["official"] = official
+                item["possible_new"] = []
+                item["news"] = []
+        _save(records, cache_dir)
+    logger.info("Found the ASX's official record for %d removed tickers", len(found))
     return len(found)
 
 

@@ -282,6 +282,11 @@
             vertical-align: top;
         }
 
+        #removed-table td:last-child {
+            min-width: 300px;
+            max-width: 560px;
+        }
+
         .news-list {
             margin: 0;
             padding-left: 16px;
@@ -621,10 +626,10 @@
                 Removed from the lists <span id="removed-count"></span>
             </div>
             <div class="market-note">
-                Tickers that left the ASX, NASDAQ or NYSE list. The usual reasons are a name or code
-                change, a takeover, a move to another exchange, or delisting. Headlines come from
-                Google News and are a starting point, not a verdict; a same-day addition is only a
-                possible new code.
+                Tickers that left the ASX, NASDAQ or NYSE list. Where the exchange has published an
+                official record (so far the ASX's code changes and delisted entities), that is shown.
+                Until then, tickers added the same day are shown as possible new codes, with
+                Google News headlines as pointers only.
             </div>
             <div class="removed-controls">
                 <input type="checkbox" id="removed-trending">
@@ -642,8 +647,7 @@
                         <th>Last stage</th>
                         <th>Last signal</th>
                         <th>Last close</th>
-                        <th>Possible new code</th>
-                        <th>News</th>
+                        <th>Why it left</th>
                     </tr>
                 </thead>
                 <tbody></tbody>
@@ -913,6 +917,26 @@
                     <ul class="news-list">${more.map(item).join('')}</ul></details>` : '');
         }
 
+        function officialCell(o) {
+            return `<div><strong>${escapeHtml(o.kind)}</strong>
+                <span class="news-meta">${fmtDay(o.date)} · official, <a href="${escapeHtml(safeLink(o.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(o.source)}</a></span></div>
+                <div>${escapeHtml(o.summary)}</div>
+                ${o.notice ? `<div class="news-meta">ASX notice: “${escapeHtml(o.notice)}”</div>` : ''}`;
+        }
+
+        function reasonCell(r) {
+            if (r.official) return officialCell(r.official);
+            const waiting = r.exchange === 'ASX'
+                ? 'No official ASX record yet.'
+                : 'Official US records are not checked yet.';
+            const next = (r.possible_new || []).map(n =>
+                `<span class="symbol-name">${escapeHtml(n.symbol)}</span> <span class="news-meta">${escapeHtml(n.name)}</span>`
+            ).join('<br>');
+            return `<div class="news-meta">${waiting}</div>`
+                + (next ? `<div>Possible new code (added the same day):<br>${next}</div>` : '')
+                + `<div class="news-meta">Headlines (unofficial):</div>${newsCell(r.news, r.news_checks)}`;
+        }
+
         function showRemovals() {
             const trendingOnly = document.getElementById('removed-trending').checked;
             const rows = removedRows.filter(r => !trendingOnly || r.trending);
@@ -926,9 +950,6 @@
                 const when = r.last_seen
                     ? `By ${fmtDay(r.removed)}<br><span class="news-meta">last seen week of ${fmtDay(r.last_seen)}</span>`
                     : fmtDay(r.removed);
-                const next = (r.possible_new || []).map(n =>
-                    `<span class="symbol-name">${escapeHtml(n.symbol)}</span> <span class="news-meta">${escapeHtml(n.name)}</span>`
-                ).join('<br>') || '—';
                 return `
                 <tr>
                     <td>${when}</td>
@@ -938,8 +959,7 @@
                     <td class="${stageClass(last.stage)}">${stageLabel(last.stage)}</td>
                     <td>${last.signal === 'BUY' ? '<strong>BUY</strong>' : (last.signal ? escapeHtml(last.signal) : '—')}</td>
                     <td class="price">${marketPrice(last.price)}</td>
-                    <td>${next}</td>
-                    <td>${newsCell(r.news, r.news_checks)}</td>
+                    <td>${reasonCell(r)}</td>
                 </tr>`;
             }).join('');
         }
