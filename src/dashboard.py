@@ -18,6 +18,7 @@ from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, update_cache
+from data.signal_history import save_week
 from data.equity_data import (
     AU_INDEX_SYMBOL,
     US_INDEX_SYMBOL,
@@ -337,6 +338,15 @@ def _scan_cached(companies: List[dict]) -> None:
     os.replace(partial, SCAN_RESULTS_FILE)
     logger.info("Market scan ranked %d of %d companies in %.0fs",
                 len(ranked), len(companies), time.monotonic() - started)
+    with lock:
+        markets = {"US": index_stages.get(US_INDEX_SYMBOL),
+                   "AU": index_stages.get(AU_INDEX_SYMBOL)}
+    try:
+        saved = save_week(ranked, markets)
+        if saved:
+            logger.info("Saved this week's signals to %s", saved)
+    except Exception as exc:
+        logger.warning("Could not save this week's signals: %s", exc)
     socketio.emit('data', get_dashboard_data())
 
 
