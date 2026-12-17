@@ -165,3 +165,33 @@ def test_is_common_stock_filters_other_securities():
     assert not check("BHAV Acquisition Corp - Units")
     assert not check("Valley National Bancorp - 5.5% Series B")
     assert not check("Some Tracker", etf=True)
+
+
+@pytest.mark.parametrize("name", [
+    "America Movil, S.A.B. de C.V. American Depositary Shares (each representing the right to receive twenty)",
+    "Brookfield Renewable Partners L.P. Limited Partnership Units",
+    "Preferred Bank - Common Stock",
+    "BlackRock, Inc. Common Stock",
+    "Invesco Ltd Common Stock",
+    "Franklin BSP Realty Trust, Inc. Common Stock",
+    "Starwood Property Trust Inc.",
+    "Northern Trust Corporation - Common Stock",
+])
+def test_real_companies_survive_the_name_filter(name):
+    """Names that resemble funds, rights or units but are ordinary shares."""
+    assert universe.is_common_stock({"name": name, "exchange": "NYSE"})
+
+
+@pytest.mark.parametrize("name", [
+    "Ares Acquisition Corporation III Class A Ordinary Shares",
+    "KRAKacquisition Corp - Class A Ordinary Shares",
+    "Churchill Capital Corp XIII - Class A Ordinary Shares",
+    "Highview Merger Corp. - Class A Ordinary Share",
+    "Invesco Municipal Trust Common Stock",
+    "BlackRock Income Trust Inc. (The)",
+    "Comcast Holdings ZONES",
+    "Synthetic Fixed-Income Securities, Inc. on behalf of STRATS(SM) Trust",
+])
+def test_shells_funds_and_repackaged_debt_are_dropped(name):
+    """Listed as shares, but not operating companies."""
+    assert not universe.is_common_stock({"name": name, "exchange": "NYSE"})
