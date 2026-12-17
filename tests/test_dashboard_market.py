@@ -59,3 +59,43 @@ def test_a_listed_watchlist_still_works(client, monkeypatch):
     monkeypatch.setenv("WATCHLIST", "AAPL, BHP.AX")
     assert dashboard.get_watchlist() == ["AAPL", "BHP.AX"]
     assert not dashboard._scan_enabled()
+
+
+from datetime import datetime, time as clock
+from zoneinfo import ZoneInfo
+
+from data.equity_data import _week_settled
+
+SYDNEY = ZoneInfo("Australia/Sydney")
+NEW_YORK = ZoneInfo("America/New_York")
+SATURDAY = 5
+
+
+@pytest.mark.parametrize("now, expected", [
+    (datetime(2026, 12, 18, 9, 0), datetime(2026, 12, 19, 10, 0)),   # Friday
+    (datetime(2026, 12, 19, 9, 59), datetime(2026, 12, 19, 10, 0)),  # Saturday, before
+    (datetime(2026, 12, 19, 10, 0), datetime(2026, 12, 26, 10, 0)),  # Saturday, at the time
+    (datetime(2026, 12, 20, 8, 0), datetime(2026, 12, 26, 10, 0)),   # Sunday
+    # Sydney's clocks go back on 5 April and forward on 4 October 2026.
+    (datetime(2026, 4, 1, 12, 0), datetime(2026, 4, 4, 10, 0)),
+    (datetime(2026, 4, 4, 11, 0), datetime(2026, 4, 11, 10, 0)),
+    (datetime(2026, 10, 3, 11, 0), datetime(2026, 10, 10, 10, 0)),
+])
+def test_next_update_is_saturday_10am_sydney(now, expected):
+    when = dashboard._next_update(now.replace(tzinfo=SYDNEY), SATURDAY, clock(10, 0))
+    assert when.replace(tzinfo=None) == expected
+    assert when.utcoffset() == expected.replace(tzinfo=SYDNEY).utcoffset()
+
+
+@pytest.mark.parametrize("day", [datetime(2026, 1, 3), datetime(2026, 3, 14), datetime(2026, 4, 11),
+                                 datetime(2026, 7, 4), datetime(2026, 11, 7)])
+def test_saturday_10am_sydney_is_after_the_us_weekly_close(day):
+    """Friday's US prices count as final by the update, whatever the clocks do."""
+    new_york = day.replace(hour=10, tzinfo=SYDNEY).astimezone(NEW_YORK).replace(tzinfo=None)
+    assert new_york >= _week_settled(datetime(new_york.year, new_york.month, new_york.day))
+
+
+def test_default_schedule(monkeypatch):
+    for name in ("UPDATE_DAY", "UPDATE_TIME", "UPDATE_TIMEZONE"):
+        monkeypatch.delenv(name, raising=False)
+    assert dashboard._update_schedule() == (SATURDAY, clock(10, 0), SYDNEY)

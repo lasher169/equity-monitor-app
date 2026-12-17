@@ -10,7 +10,8 @@ from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 import datetime as _dt
 from datetime import datetime, timedelta
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
+from zoneinfo import ZoneInfo
 import threading
 import time
 import json
@@ -83,8 +84,12 @@ SCAN_RESULTS_FILE = Path("data_cache") / "scan_results.json"
 MAX_PAGE_SIZE = 200
 DEFAULT_SCAN_EXCHANGES = "NASDAQ,NYSE,ASX"
 
-# How often the background thread re-runs the market data refresh.
-DEFAULT_REFRESH_INTERVAL_SECONDS = 21600
+# Everything is updated once a week. 10am Saturday in Sydney is after Friday's
+# close in New York all year round.
+DEFAULT_UPDATE_DAY = "Saturday"
+DEFAULT_UPDATE_TIME = "10:00"
+DEFAULT_UPDATE_TIMEZONE = "Australia/Sydney"
+DAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 
 # Guards against starting more than one refresh thread.
 _refresh_thread: Optional[threading.Thread] = None
@@ -377,17 +382,14 @@ def _scan_cached(companies: List[dict]) -> None:
 
 
 def _refresh_market_scan() -> None:
-    """Update the ticker lists, scan what is cached, download prices, scan again.
+    """Scan what is cached, download what is missing or old, then scan again.
 
-    Companies no longer listed drop out before any price is downloaded.
-    Failures are logged and leave the previous results in place.
+    A scan already running is waited for, not skipped. Failures are logged and
+    leave the previous results in place.
     """
-    if not _scan_lock.acquire(blocking=False):
-        return
+    _scan_lock.acquire()
     try:
         exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
-        _set_scan_status("Checking ticker lists")
-        refresh_listings(exchanges)
         companies = get_companies(exchanges)
         if not _watch_all():
             companies = companies[:int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))]
@@ -461,6 +463,13 @@ def refresh_market_data(start: str = "2010-01-01") -> None:
 
 def _do_refresh(start: str) -> None:
     """Fetch all watchlist symbols and store them in market_data."""
+    if _scan_enabled():
+        # Lists first, so that no price is downloaded for a delisted company.
+        _set_scan_status("Checking ticker lists")
+        try:
+            refresh_listings(os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(","))
+        except Exception as exc:
+            logger.warning("Ticker lists not checked: %s", exc)
     symbols = get_watchlist()
     index_symbols = sorted({_index_symbol_for(symbol) for symbol in symbols}
                            or {US_INDEX_SYMBOL, AU_INDEX_SYMBOL})
@@ -684,14 +693,48 @@ def get_symbol(product_id):
     })
 
 
-def _refresh_loop(interval_seconds: int) -> None:
-    """Re-run the market data refresh on a fixed interval and push to clients.
+def _update_schedule() -> Tuple[int, _dt.time, ZoneInfo]:
+    """The weekly update's day (0 = Monday), time and timezone, from settings."""
+    day = (os.getenv("UPDATE_DAY") or DEFAULT_UPDATE_DAY).strip().upper()
+    if day not in DAYS:
+        logger.warning("UPDATE_DAY=%s is not a day; using %s", day, DEFAULT_UPDATE_DAY)
+        day = DEFAULT_UPDATE_DAY.upper()
+    text = os.getenv("UPDATE_TIME") or DEFAULT_UPDATE_TIME
+    try:
+        hour, minute = (int(part) for part in text.strip().split(":"))
+        at = _dt.time(hour, minute)
+    except ValueError:
+        logger.warning("UPDATE_TIME=%s is not a time like 10:00; using %s",
+                       text, DEFAULT_UPDATE_TIME)
+        at = _dt.time(10, 0)
+    name = os.getenv("UPDATE_TIMEZONE") or DEFAULT_UPDATE_TIMEZONE
+    try:
+        zone = ZoneInfo(name)
+    except Exception:
+        logger.warning("UPDATE_TIMEZONE=%s is unknown; using %s", name, DEFAULT_UPDATE_TIMEZONE)
+        zone = ZoneInfo(DEFAULT_UPDATE_TIMEZONE)
+    return DAYS.index(day), at, zone
 
-    Args:
-        interval_seconds: Seconds to sleep between refreshes.
-    """
+
+def _next_update(now: datetime, weekday: int, at: _dt.time) -> datetime:
+    """The first update after ``now`` (timezone-aware), in now's timezone."""
+    day = now.date() + timedelta(days=(weekday - now.weekday()) % 7)
+    when = datetime.combine(day, at, now.tzinfo)
+    if when <= now:
+        when = datetime.combine(day + timedelta(days=7), at, now.tzinfo)
+    return when
+
+
+def _refresh_loop() -> None:
+    """Run the weekly update at its scheduled time and push it to clients."""
+    weekday, at, zone = _update_schedule()
     while True:
-        time.sleep(interval_seconds)
+        when = _next_update(datetime.now(zone), weekday, at)
+        logger.info("Next update: %s", when.strftime("%a %d %b %Y %H:%M %Z"))
+        # Short sleeps, so a changed clock or a suspended machine cannot make
+        # the update badly late.
+        while time.time() < when.timestamp():
+            time.sleep(min(600.0, when.timestamp() - time.time()))
         try:
             refresh_market_data()
             socketio.emit('data', get_dashboard_data())
@@ -705,14 +748,10 @@ def _start_refresh_thread() -> None:
     global _refresh_thread
     if _refresh_thread is not None:
         return
-    interval = int(os.getenv("REFRESH_INTERVAL_SECONDS",
-                             str(DEFAULT_REFRESH_INTERVAL_SECONDS)))
     _refresh_thread = threading.Thread(
-        target=_refresh_loop, args=(interval,), daemon=True,
-        name="market-data-refresh",
+        target=_refresh_loop, daemon=True, name="market-data-refresh",
     )
     _refresh_thread.start()
-    logger.info("Market data refresh thread started (every %ds)", interval)
 
 
 def run_dashboard(host: str = None, port: int = None, debug: bool = False,
