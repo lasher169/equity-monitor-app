@@ -99,6 +99,23 @@ def _read_unavailable(path: str) -> Dict[str, dict]:
             for symbol in stored}
 
 
+def _resting(unavailable: Dict[str, dict]) -> Callable[[str], bool]:
+    """Tell whether a symbol has failed often enough to be left for a week."""
+    cutoff = time.time() - UNAVAILABLE_DAYS * 86400
+
+    def resting(symbol: str) -> bool:
+        record = unavailable.get(symbol)
+        return bool(record and record["fails"] >= MAX_FAILURES and record["checked"] > cutoff)
+    return resting
+
+
+def pending(symbols: List[str], cache_dir: str = ed.DEFAULT_CACHE_DIR) -> List[str]:
+    """Symbols that update_cache would still download."""
+    resting = _resting(_read_unavailable(os.path.join(cache_dir, UNAVAILABLE_FILE)))
+    return [symbol for symbol in symbols
+            if not resting(symbol) and not is_current(symbol, cache_dir)]
+
+
 def update_cache(symbols: List[str], cache_dir: str = ed.DEFAULT_CACHE_DIR,
                  progress: Optional[Callable[[int, int], None]] = None,
                  sleep: Callable[[float], None] = time.sleep) -> int:
@@ -115,14 +132,7 @@ def update_cache(symbols: List[str], cache_dir: str = ed.DEFAULT_CACHE_DIR,
     """
     path = os.path.join(cache_dir, UNAVAILABLE_FILE)
     unavailable = _read_unavailable(path)
-    cutoff = time.time() - UNAVAILABLE_DAYS * 86400
-
-    def resting(symbol: str) -> bool:
-        record = unavailable.get(symbol)
-        return bool(record and record["fails"] >= MAX_FAILURES and record["checked"] > cutoff)
-
-    stale = [symbol for symbol in symbols
-             if not resting(symbol) and not is_current(symbol, cache_dir)]
+    stale = pending(symbols, cache_dir)
     # Symbols that failed before go last and are not waited for.
     todo = [symbol for symbol in stale if symbol not in unavailable]
     fresh = len(todo)

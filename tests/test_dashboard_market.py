@@ -1,5 +1,7 @@
 """Tests for the all-companies watchlist served by the dashboard."""
 
+import time as time_module
+
 import pytest
 
 import dashboard
@@ -59,3 +61,86 @@ def test_a_listed_watchlist_still_works(client, monkeypatch):
     monkeypatch.setenv("WATCHLIST", "AAPL, BHP.AX")
     assert dashboard.get_watchlist() == ["AAPL", "BHP.AX"]
     assert not dashboard._scan_enabled()
+
+
+from datetime import datetime, time as clock
+from zoneinfo import ZoneInfo
+
+from data.equity_data import _week_settled
+
+SYDNEY = ZoneInfo("Australia/Sydney")
+NEW_YORK = ZoneInfo("America/New_York")
+SATURDAY = 5
+
+
+@pytest.mark.parametrize("now, expected", [
+    (datetime(2026, 12, 18, 9, 0), datetime(2026, 12, 19, 10, 0)),   # Friday
+    (datetime(2026, 12, 19, 9, 59), datetime(2026, 12, 19, 10, 0)),  # Saturday, before
+    (datetime(2026, 12, 19, 10, 0), datetime(2026, 12, 26, 10, 0)),  # Saturday, at the time
+    (datetime(2026, 12, 20, 8, 0), datetime(2026, 12, 26, 10, 0)),   # Sunday
+    # Sydney's clocks go back on 5 April and forward on 4 October 2026.
+    (datetime(2026, 4, 1, 12, 0), datetime(2026, 4, 4, 10, 0)),
+    (datetime(2026, 4, 4, 11, 0), datetime(2026, 4, 11, 10, 0)),
+    (datetime(2026, 10, 3, 11, 0), datetime(2026, 10, 10, 10, 0)),
+])
+def test_next_update_is_saturday_10am_sydney(now, expected):
+    when = dashboard._next_update(now.replace(tzinfo=SYDNEY), SATURDAY, clock(10, 0))
+    assert when.replace(tzinfo=None) == expected
+    assert when.utcoffset() == expected.replace(tzinfo=SYDNEY).utcoffset()
+
+
+@pytest.mark.parametrize("day", [datetime(2026, 1, 3), datetime(2026, 3, 14), datetime(2026, 4, 11),
+                                 datetime(2026, 7, 4), datetime(2026, 11, 7)])
+def test_saturday_10am_sydney_is_after_the_us_weekly_close(day):
+    """Friday's US prices count as final by the update, whatever the clocks do."""
+    new_york = day.replace(hour=10, tzinfo=SYDNEY).astimezone(NEW_YORK).replace(tzinfo=None)
+    assert new_york >= _week_settled(datetime(new_york.year, new_york.month, new_york.day))
+
+
+def test_default_schedule(monkeypatch):
+    for name in ("UPDATE_DAY", "UPDATE_TIME", "UPDATE_TIMEZONE"):
+        monkeypatch.delenv(name, raising=False)
+    assert dashboard._update_schedule() == (SATURDAY, clock(10, 0), SYDNEY)
+
+
+@pytest.fixture
+def steps(monkeypatch):
+    """Record the weekly update's steps instead of running them."""
+    done = []
+    monkeypatch.setenv("WATCHLIST", "ALL")
+    monkeypatch.setattr(dashboard, "_holdings_enabled", lambda: True)
+    monkeypatch.setattr(dashboard, "refresh_listings", lambda exchanges: done.append("lists"))
+    monkeypatch.setattr(dashboard, "fetch_weekly_ohlcv",
+                        lambda symbol, start: done.append("index " + symbol) or [])
+
+    def scan():
+        done.append("start prices")
+        time_module.sleep(0.05)  # a background step would let the next one start now
+        done.append("prices done")
+    monkeypatch.setattr(dashboard, "_refresh_market_scan", scan)
+    monkeypatch.setattr(dashboard, "_refresh_holdings", lambda: done.append("holdings"))
+    return done
+
+
+
+def test_weekly_update_runs_each_step_after_the_last(steps, monkeypatch):
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: (0, 100))
+    dashboard._weekly_update(sleep=lambda seconds: steps.append("wait"))
+    assert steps == ["lists", "index ^AXJO", "index ^GSPC",
+                     "start prices", "prices done", "holdings"]
+
+
+def test_prices_are_retried_hourly_while_yahoo_is_not_answering(steps, monkeypatch):
+    missing = iter([(900, 7000), (400, 7000), (100, 7000), (100, 7000)])
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: next(missing))
+    waits = []
+    dashboard._weekly_update(sleep=waits.append)
+    assert waits == [3600, 3600]
+    assert steps.count("prices done") == 3
+
+
+def test_retries_stop_after_six_hours(steps, monkeypatch):
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: (7000, 7000))
+    waits = []
+    dashboard._weekly_update(sleep=waits.append)
+    assert len(waits) == dashboard.MISSING_RETRIES

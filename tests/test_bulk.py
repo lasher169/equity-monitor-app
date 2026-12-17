@@ -95,3 +95,11 @@ def test_get_companies_uses_the_full_asx_list(monkeypatch):
 
     assert [row["symbol"] for row in bulk.get_companies()] == ["AAPL", "ZAG.AX"]
     assert [row["symbol"] for row in bulk.get_companies(["ASX"])] == ["ZAG.AX"]
+
+
+def test_pending_skips_current_and_resting_symbols(tmp_path, monkeypatch):
+    monkeypatch.setattr(bulk, "is_current", lambda symbol, cache_dir: symbol == "CURRENT")
+    now = bulk.time.time()
+    (tmp_path / bulk.UNAVAILABLE_FILE).write_text(json.dumps({
+        "RESTING": {"fails": 3, "checked": now}, "ONCE": {"fails": 1, "checked": now}}))
+    assert bulk.pending(["CURRENT", "RESTING", "ONCE", "OLD"], str(tmp_path)) == ["ONCE", "OLD"]

@@ -247,8 +247,8 @@ def _exchange_time(symbol: str, epoch: Optional[float] = None) -> datetime:
 
 
 def _week_settled(day: datetime) -> datetime:
-    """Friday 18:00 of the bar's week, safely after both markets close."""
-    return day + timedelta(days=4 - day.weekday(), hours=18)
+    """Friday 17:00 of the bar's week, an hour after both markets close."""
+    return day + timedelta(days=4 - day.weekday(), hours=17)
 
 
 def _missed_weekly_close(symbol: str, path: str) -> bool:
