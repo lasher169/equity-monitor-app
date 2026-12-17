@@ -20,7 +20,7 @@ import os
 import re
 import time
 import urllib.request
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 try:
     from logger import get_logger
@@ -44,6 +44,10 @@ DEFAULT_CACHE_DIR = "data_cache"
 
 #: Constituent lists change rarely, so a week-old cache is still good.
 CACHE_MAX_AGE_DAYS = 7
+
+#: A new list much shorter than the saved one is a broken download, not mass
+#: delistings, so it is ignored.
+MIN_LIST_RATIO = 0.9
 
 #: Exchange order used by get_universe when no filter is supplied.
 EXCHANGE_ORDER = ("NASDAQ", "NYSE", "ASX")
@@ -139,8 +143,11 @@ def _write_text(path: str, text: str) -> None:
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
+    # Written aside then swapped in, so a crash cannot leave half a list behind.
+    partial = f"{path}.tmp"
+    with open(partial, "w", encoding="utf-8") as handle:
         handle.write(text)
+    os.replace(partial, path)
 
 
 def _read_text(path: str) -> str:
@@ -261,60 +268,100 @@ def _sanitise_symbols(rows: Sequence[dict], label: str = "universe") -> List[dic
     return kept
 
 
-def fetch_nasdaq_listed(cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+def _listing(label: str, url: str, filename: str, parse: Callable[[str], List[dict]],
+             cache_dir: str, refresh: bool = False) -> List[dict]:
+    """Return one exchange's list, downloading it when old or when asked to.
+
+    A failed or suspiciously short download leaves the saved list in place.
+
+    Args:
+        label: Exchange name for the log.
+        url: Where the list is published.
+        filename: Cache file name.
+        parse: Turns the file's text into universe rows.
+        cache_dir: Directory holding the cache files.
+        refresh: Download even when the saved list is recent.
+
+    Returns:
+        Universe rows; empty when the download fails and nothing is saved.
+    """
+    path = _cache_path(cache_dir, filename)
+    saved = parse(_read_text(path)) if os.path.exists(path) else []
+    if saved and not refresh and _cache_is_fresh(path):
+        return _sanitise_symbols(saved, label)
+    try:
+        text = _download_text(url)
+        rows = parse(text)
+    except Exception as exc:
+        logger.warning("%s list download failed (%s); using the saved list", label, exc)
+        return _sanitise_symbols(saved, label)
+    if not rows or len(rows) < len(saved) * MIN_LIST_RATIO:
+        logger.warning("%s list has %d entries but the saved one has %d; using the saved list",
+                       label, len(rows), len(saved))
+        return _sanitise_symbols(saved, label)
+    _write_text(path, text)
+    rows = _sanitise_symbols(rows, label)
+    if saved:
+        _log_changes(label, saved, rows)
+    return rows
+
+
+def _log_changes(label: str, saved: List[dict], rows: List[dict]) -> None:
+    """Log which companies joined or left an exchange's list."""
+    before, after = ({row["symbol"] for row in group if _SYMBOL_PATTERN.match(row["symbol"])
+                      and is_common_stock(row)} for group in (saved, rows))
+    logger.info("%s list checked: %d companies, %d added, %d removed",
+                label, len(after), len(after - before), len(before - after))
+    for change, symbols in (("added", after - before), ("removed", before - after)):
+        if symbols:
+            logger.info("%s %s: %s", label, change, ", ".join(sorted(symbols)))
+
+
+def refresh_listings(exchanges: Sequence[str] = EXCHANGE_ORDER,
+                     cache_dir: str = DEFAULT_CACHE_DIR) -> None:
+    """Download the exchanges' current lists, replacing the saved ones.
+
+    Args:
+        exchanges: Names among NASDAQ, NYSE and ASX.
+        cache_dir: Directory holding the cache files.
+    """
+    wanted = {name.strip().upper() for name in exchanges if name.strip()} or set(EXCHANGE_ORDER)
+    for label, fetch in (("NASDAQ", fetch_nasdaq_listed), ("NYSE", fetch_other_listed),
+                         ("ASX", fetch_asx_listed)):
+        if label in wanted:
+            fetch(cache_dir, refresh=True)
+
+
+def fetch_nasdaq_listed(cache_dir: str = DEFAULT_CACHE_DIR,
+                        refresh: bool = False) -> List[dict]:
     """Return the NASDAQ-listed universe, cached for a week.
 
     Args:
         cache_dir: Directory holding the cache files.
+        refresh: Download even when the saved list is recent.
 
     Returns:
         Rows of {"symbol", "name", "exchange": "NASDAQ"}; empty when the
         download fails and no cache exists.
     """
-    path = _cache_path(cache_dir, NASDAQ_LISTED_CACHE)
-    if _cache_is_fresh(path):
-        return _sanitise_symbols(_parse_nasdaq_listed(_read_text(path)), "NASDAQ")
-
-    try:
-        text = _download_text(NASDAQ_LISTED_URL)
-    except Exception as exc:
-        logger.warning("NASDAQ listed download failed (%s); falling back to cache", exc)
-        if os.path.exists(path):
-            return _sanitise_symbols(_parse_nasdaq_listed(_read_text(path)), "NASDAQ")
-        return []
-
-    rows = _sanitise_symbols(_parse_nasdaq_listed(text), "NASDAQ")
-    if rows:
-        _write_text(path, text)
-    return rows
+    return _listing("NASDAQ", NASDAQ_LISTED_URL, NASDAQ_LISTED_CACHE,
+                    _parse_nasdaq_listed, cache_dir, refresh)
 
 
-def fetch_other_listed(cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+def fetch_other_listed(cache_dir: str = DEFAULT_CACHE_DIR,
+                       refresh: bool = False) -> List[dict]:
     """Return the NYSE-listed universe, cached for a week.
 
     Args:
         cache_dir: Directory holding the cache files.
+        refresh: Download even when the saved list is recent.
 
     Returns:
         Rows of {"symbol", "name", "exchange": "NYSE"}; empty when the
         download fails and no cache exists.
     """
-    path = _cache_path(cache_dir, OTHER_LISTED_CACHE)
-    if _cache_is_fresh(path):
-        return _sanitise_symbols(_parse_other_listed(_read_text(path)), "NYSE")
-
-    try:
-        text = _download_text(OTHER_LISTED_URL)
-    except Exception as exc:
-        logger.warning("NYSE listed download failed (%s); falling back to cache", exc)
-        if os.path.exists(path):
-            return _sanitise_symbols(_parse_other_listed(_read_text(path)), "NYSE")
-        return []
-
-    rows = _sanitise_symbols(_parse_other_listed(text), "NYSE")
-    if rows:
-        _write_text(path, text)
-    return rows
+    return _listing("NYSE", OTHER_LISTED_URL, OTHER_LISTED_CACHE,
+                    _parse_other_listed, cache_dir, refresh)
 
 
 def _read_html_tables(url: str) -> List[Any]:
@@ -491,27 +538,20 @@ def _parse_asx_listed(text: str) -> List[dict]:
             for row in csv.DictReader(lines[start:]) if row.get("ASX code")]
 
 
-def fetch_asx_listed(cache_dir: str = DEFAULT_CACHE_DIR) -> List[dict]:
+def fetch_asx_listed(cache_dir: str = DEFAULT_CACHE_DIR,
+                     refresh: bool = False) -> List[dict]:
     """Return every ASX-listed company, cached for a week.
 
     Args:
         cache_dir: Directory holding the cache files.
+        refresh: Download even when the saved list is recent.
 
     Returns:
         Rows of {"symbol", "name", "exchange": "ASX"}; empty when the download
         fails and no cache exists.
     """
-    path = _cache_path(cache_dir, ASX_LISTED_CACHE)
-    if not _cache_is_fresh(path):
-        try:
-            text = _download_text(ASX_LISTED_URL)
-            if _parse_asx_listed(text):
-                _write_text(path, text)
-        except Exception as exc:
-            logger.warning("ASX listed download failed (%s); falling back to cache", exc)
-    if not os.path.exists(path):
-        return []
-    return _sanitise_symbols(_parse_asx_listed(_read_text(path)), "ASX")
+    return _listing("ASX", ASX_LISTED_URL, ASX_LISTED_CACHE,
+                    _parse_asx_listed, cache_dir, refresh)
 
 
 def is_common_stock(row: dict) -> bool:
