@@ -19,7 +19,7 @@ from collections import defaultdict, deque
 from dotenv import load_dotenv
 from storage import Storage
 from logger import get_logger, rotating_file_handler
-from data.bulk import START as HISTORY_START, get_companies, update_cache
+from data.bulk import START as HISTORY_START, get_companies, pending, update_cache
 from data import ibkr_flex
 from data.signal_history import save_week
 from data.universe import refresh_listings
@@ -89,6 +89,11 @@ DEFAULT_SCAN_EXCHANGES = "NASDAQ,NYSE,ASX"
 DEFAULT_UPDATE_DAY = "Saturday"
 DEFAULT_UPDATE_TIME = "10:00"
 DEFAULT_UPDATE_TIMEZONE = "Australia/Sydney"
+#: After the weekly update, prices are tried again hourly while more than this
+#: share of companies still lack them, which means Yahoo stopped answering.
+MISSING_RETRY_SHARE = 0.05
+MISSING_RETRIES = 6
+RETRY_WAIT_SECONDS = 3600
 DAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 
 # Guards against starting more than one refresh thread.
@@ -440,7 +445,7 @@ def _refresh_holdings() -> None:
         _holdings_lock.release()
 
 
-def refresh_market_data(start: str = "2010-01-01") -> None:
+def refresh_market_data(start: str = "2010-01-01", wait: bool = False) -> None:
     """Populate market_data and price_history from the equity data layer.
 
     Fetches the two market indices once, then daily and weekly bars for every
@@ -450,6 +455,9 @@ def refresh_market_data(start: str = "2010-01-01") -> None:
 
     Args:
         start: Inclusive start date for the fetched history.
+        wait: Run the market scan and the holdings review one after the other
+            and return when both are done. Otherwise they run in the background
+            so that the page is not kept waiting.
     """
     global _refreshing
     with lock:
@@ -459,6 +467,14 @@ def refresh_market_data(start: str = "2010-01-01") -> None:
     finally:
         with lock:
             _refreshing = False
+    steps = ([_refresh_market_scan] if _scan_enabled() else []) + \
+        ([_refresh_holdings] if _holdings_enabled() else [])
+    if wait:
+        for step in steps:
+            step()
+    else:
+        for step in steps:
+            threading.Thread(target=step, daemon=True, name=step.__name__).start()
 
 
 def _do_refresh(start: str) -> None:
@@ -508,12 +524,6 @@ def _do_refresh(start: str) -> None:
             history.extend((bar["time"], bar["close"]) for bar in daily)
 
     logger.info("Market data refreshed for %d symbols", len(market_data))
-    if _holdings_enabled():
-        threading.Thread(target=_refresh_holdings, daemon=True, name="holdings").start()
-    if _scan_enabled():
-        # Minutes to an hour of work, so the page must not wait for it.
-        threading.Thread(target=_refresh_market_scan, daemon=True,
-                         name="market-scan").start()
 
 
 @app.teardown_appcontext
@@ -736,11 +746,42 @@ def _refresh_loop() -> None:
         while time.time() < when.timestamp():
             time.sleep(min(600.0, when.timestamp() - time.time()))
         try:
-            refresh_market_data()
+            _weekly_update()
             socketio.emit('data', get_dashboard_data())
             socket_logger.info("scheduled refresh pushed to clients")
         except Exception as exc:
             logger.warning("Scheduled market data refresh failed: %s", exc)
+
+
+def _missing_prices() -> Tuple[int, int]:
+    """Companies still without this week's prices, and how many there are."""
+    if not _scan_enabled():
+        return 0, 0
+    companies = get_companies(os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(","))
+    if not _watch_all():
+        companies = companies[:int(os.getenv("SCAN_LIMIT", DEFAULT_SCAN_LIMIT))]
+    return len(pending([row["symbol"] for row in companies])), len(companies)
+
+
+def _weekly_update(sleep=time.sleep) -> None:
+    """One step after another: ticker lists, indexes, prices, analysis, holdings.
+
+    If Yahoo stops answering part way, the prices and analysis are tried
+    again hourly, so that the week's results are complete well before Sunday.
+    """
+    started = time.monotonic()
+    refresh_market_data(wait=True)
+    for attempt in range(MISSING_RETRIES):
+        missing, total = _missing_prices()
+        if missing <= total * MISSING_RETRY_SHARE:
+            break
+        logger.warning("%d of %d companies still lack this week's prices; "
+                       "trying again in an hour", missing, total)
+        sleep(RETRY_WAIT_SECONDS)
+        _refresh_market_scan()
+    missing, total = _missing_prices()
+    logger.info("Weekly update finished in %.0f minutes: %d of %d companies have "
+                "this week's prices", (time.monotonic() - started) / 60, total - missing, total)
 
 
 def _start_refresh_thread() -> None:

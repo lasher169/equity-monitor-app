@@ -1,5 +1,7 @@
 """Tests for the all-companies watchlist served by the dashboard."""
 
+import time as time_module
+
 import pytest
 
 import dashboard
@@ -99,3 +101,46 @@ def test_default_schedule(monkeypatch):
     for name in ("UPDATE_DAY", "UPDATE_TIME", "UPDATE_TIMEZONE"):
         monkeypatch.delenv(name, raising=False)
     assert dashboard._update_schedule() == (SATURDAY, clock(10, 0), SYDNEY)
+
+
+@pytest.fixture
+def steps(monkeypatch):
+    """Record the weekly update's steps instead of running them."""
+    done = []
+    monkeypatch.setenv("WATCHLIST", "ALL")
+    monkeypatch.setattr(dashboard, "_holdings_enabled", lambda: True)
+    monkeypatch.setattr(dashboard, "refresh_listings", lambda exchanges: done.append("lists"))
+    monkeypatch.setattr(dashboard, "fetch_weekly_ohlcv",
+                        lambda symbol, start: done.append("index " + symbol) or [])
+
+    def scan():
+        done.append("start prices")
+        time_module.sleep(0.05)  # a background step would let the next one start now
+        done.append("prices done")
+    monkeypatch.setattr(dashboard, "_refresh_market_scan", scan)
+    monkeypatch.setattr(dashboard, "_refresh_holdings", lambda: done.append("holdings"))
+    return done
+
+
+
+def test_weekly_update_runs_each_step_after_the_last(steps, monkeypatch):
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: (0, 100))
+    dashboard._weekly_update(sleep=lambda seconds: steps.append("wait"))
+    assert steps == ["lists", "index ^AXJO", "index ^GSPC",
+                     "start prices", "prices done", "holdings"]
+
+
+def test_prices_are_retried_hourly_while_yahoo_is_not_answering(steps, monkeypatch):
+    missing = iter([(900, 7000), (400, 7000), (100, 7000), (100, 7000)])
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: next(missing))
+    waits = []
+    dashboard._weekly_update(sleep=waits.append)
+    assert waits == [3600, 3600]
+    assert steps.count("prices done") == 3
+
+
+def test_retries_stop_after_six_hours(steps, monkeypatch):
+    monkeypatch.setattr(dashboard, "_missing_prices", lambda: (7000, 7000))
+    waits = []
+    dashboard._weekly_update(sleep=waits.append)
+    assert len(waits) == dashboard.MISSING_RETRIES
