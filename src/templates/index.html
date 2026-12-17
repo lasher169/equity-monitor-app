@@ -461,6 +461,33 @@
             </div>
         </div>
 
+        <div class="panel" id="holdings-panel" hidden>
+            <div class="panel-title">
+                <span class="panel-icon">💼</span>
+                My holdings
+            </div>
+            <div class="market-note" id="holdings-note" role="status"></div>
+            <div class="table-scroll">
+            <table id="holdings-table">
+                <thead>
+                    <tr>
+                        <th>Symbol</th>
+                        <th>Company</th>
+                        <th>Shares</th>
+                        <th>Cost</th>
+                        <th>Price</th>
+                        <th>Gain %</th>
+                        <th>Stage</th>
+                        <th>Stop</th>
+                        <th>Action</th>
+                        <th>Why</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+            </div>
+        </div>
+
         <div class="panel" id="watchlist-panel">
             <div class="panel-title">
                 <span class="panel-icon">📊</span>
@@ -733,6 +760,44 @@
             return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
         }
 
+        async function loadHoldings() {
+            let data;
+            try {
+                data = await (await fetch('/api/holdings')).json();
+            } catch (error) {
+                console.error('Error fetching holdings:', error);
+                return;
+            }
+            document.getElementById('holdings-panel').hidden = data.status === 'off';
+            if (data.status === 'off') return;
+            const rows = data.rows || [];
+            const note = document.getElementById('holdings-note');
+            if (data.status === 'needs_password') {
+                note.textContent = 'Set DASHBOARD_PASSWORD in .env and restart to show your holdings.';
+            } else if (data.error) {
+                note.textContent = `${data.error}.` + (rows.length ? ` Showing the last report (${data.as_of || 'date unknown'}).` : '');
+            } else if (!rows.length) {
+                note.textContent = data.as_of ? `No share holdings in the IBKR report for ${data.as_of}.` : 'Waiting for the IBKR report.';
+            } else {
+                note.textContent = `IBKR report for ${data.as_of || 'an unknown date'}. Stops only ever rise, starting from when the app first saw each holding.`;
+            }
+            document.querySelector('#holdings-table').hidden = !rows.length;
+            document.querySelector('#holdings-table tbody').innerHTML = rows.map(h => `
+                <tr>
+                    <td><span class="symbol-name">${escapeHtml(h.symbol)}</span></td>
+                    <td>${escapeHtml(h.name)}</td>
+                    <td>${h.quantity.toLocaleString()}</td>
+                    <td>${marketPrice(h.cost)}</td>
+                    <td class="price">${marketPrice(h.price)} ${escapeHtml(h.currency)}</td>
+                    <td class="${h.gain_pct == null ? 'neutral' : (h.gain_pct >= 0 ? 'positive' : 'negative')}">${h.gain_pct == null ? '—' : (h.gain_pct >= 0 ? '+' : '') + h.gain_pct.toFixed(1) + '%'}</td>
+                    <td class="${stageClass(h.stage)}">${stageLabel(h.stage)}</td>
+                    <td>${marketPrice(h.stop)}</td>
+                    <td class="${h.action === 'SELL' ? 'negative' : 'neutral'}"><strong>${h.action || '—'}</strong></td>
+                    <td>${escapeHtml(h.reason)}</td>
+                </tr>
+            `).join('');
+        }
+
         let marketPage = 1;
         let marketRequest = 0;
 
@@ -980,6 +1045,8 @@
 
         // Initial load fallback in case the socket is slow to connect.
         fetchData();
+        loadHoldings();
+        setInterval(loadHoldings, 60000);
     </script>
 </body>
 </html>

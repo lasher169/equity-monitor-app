@@ -2,7 +2,6 @@
 
 import json
 import os
-import time
 
 import pytest
 
@@ -37,21 +36,43 @@ def test_only_stale_symbols_are_downloaded(yahoo, tmp_path):
     assert yahoo.batches == [["OLD"]]
 
 
-def test_symbols_without_data_are_skipped_then_retried_last(yahoo, tmp_path):
+def test_one_missed_answer_does_not_hide_a_company(yahoo, tmp_path):
+    """Yahoo skipping a symbol once is not proof that it is delisted."""
+    yahoo.dead = {"GSHD"}
+    _update(yahoo, ["GSHD", "A", "B"], tmp_path)
+    yahoo.dead = set()
+    yahoo.batches.clear()
+
+    _update(yahoo, ["GSHD", "C"], tmp_path)
+
+    assert yahoo.batches == [["C", "GSHD"]]  # retried, after everything else
+    assert json.loads((tmp_path / bulk.UNAVAILABLE_FILE).read_text()) == {}
+
+
+def test_symbol_rests_only_after_repeated_separate_failures(yahoo, tmp_path, monkeypatch):
     yahoo.dead = {"DEAD"}
-    symbols = ["DEAD", "A", "B"]
-    assert _update(yahoo, symbols, tmp_path) == 2
+    clock = [1_000_000.0]
+    monkeypatch.setattr(bulk.time, "time", lambda: clock[0])
 
-    yahoo.batches.clear()
-    _update(yahoo, symbols, tmp_path)
-    assert yahoo.batches == [["A", "B"]]
+    def tried():
+        yahoo.batches.clear()
+        _update(yahoo, ["DEAD"], tmp_path)
+        return bool(yahoo.batches)
 
-    # A week later it gets one more try, after everything else.
-    path = tmp_path / bulk.UNAVAILABLE_FILE
-    path.write_text(json.dumps({"DEAD": time.time() - 8 * 86400}))
-    yahoo.batches.clear()
-    _update(yahoo, symbols, tmp_path)
-    assert yahoo.batches == [["A", "B", "DEAD"]]
+    # Restarting the app over and over counts as a single failure.
+    assert all(tried() for _ in range(5))
+    for _ in range(bulk.MAX_FAILURES - 1):
+        clock[0] += bulk.FAILURE_GAP
+        assert tried()
+    assert not tried()
+    clock[0] += bulk.UNAVAILABLE_DAYS * 86400
+    assert tried()
+
+
+@pytest.mark.parametrize("old", [["GSHD"], {"GSHD": 9e9}])
+def test_symbols_given_up_on_by_earlier_versions_are_retried(yahoo, tmp_path, old):
+    (tmp_path / bulk.UNAVAILABLE_FILE).write_text(json.dumps(old))
+    assert _update(yahoo, ["GSHD"], tmp_path) == 1
 
 
 def test_outage_stops_without_marking_companies_dead(yahoo, tmp_path):

@@ -63,8 +63,22 @@ _SHARE_CLASS_PATTERN = re.compile(r"^([A-Z]+)\.([A-QSTVX-Z])$")
 #: Security names that are not a company's ordinary shares.
 _NON_COMMON_PATTERN = re.compile(
     r"\b(?:warrants?|units?|rights?|preferred|preference|notes?|debentures?|"
-    r"bonds?|etf|etn|fund|acquisition corp|acquisition co|blank check)\b"
-    r"|\d%|\bspac\b", re.IGNORECASE)
+    r"bonds?|etf|etn|fund|blank check)\b|\d%"
+    # Shell companies raised to buy another business.
+    r"|acquisitions?\d*\b|\bspac\b|\bmerger corp|\bcapital corp [ivx]+\b"
+    # Repackaged debt that trades like a share.
+    r"|\bstrats\b|\bzones\b|\bfixed-income securities\b"
+    # Closed-end funds that are called trusts; property trusts are companies.
+    r"|\b(?:blackrock|invesco|franklin|gabelli|gamco|royce|john hancock|"
+    r"western asset|angel oak|xai)\b(?!.*\brealty\b).*\btrust\b"
+    r"|\beaton vance\b|\babrdn\b|\bblackrock resources\b"
+    r"|\bmunicipals?\b|\btax free\b", re.IGNORECASE)
+
+#: Wording that would trip the filter above but describes ordinary equity:
+#: partnership units, depositary receipts and two companies' own names.
+_ORDINARY_PATTERN = re.compile(
+    r"\b(?:common|limited partnership|depositary) units?\b|\bl\.p\.\s+units\b"
+    r"|\brights? to receive\b|\bpreferred bank\b|\bour bond\b", re.IGNORECASE)
 
 _BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -516,8 +530,7 @@ def is_common_stock(row: dict) -> bool:
         return True
     if row.get("etf"):
         return False
-    # A partnership's common units are its ordinary shares.
-    name = re.sub(r"\bcommon units?\b", "", row.get("name") or "", flags=re.IGNORECASE)
+    name = _ORDINARY_PATTERN.sub("", row.get("name") or "")
     return not _NON_COMMON_PATTERN.search(name)
 
 
