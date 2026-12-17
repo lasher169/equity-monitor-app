@@ -22,7 +22,8 @@ from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, pending, update_cache
 from data import ibkr_flex
 from data.signal_history import save_week
-from data.universe import refresh_listings
+from data import removals
+from data.universe import listed_symbols, refresh_listings
 from data.equity_data import (
     AU_INDEX_SYMBOL,
     US_INDEX_SYMBOL,
@@ -413,6 +414,19 @@ def _refresh_market_scan() -> None:
         _scan_lock.release()
 
 
+def _update_removals() -> None:
+    """Record companies gone since the saved weekly results, then find news."""
+    cache_dir = str(SCAN_RESULTS_FILE.parent)
+    try:
+        exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        found = removals.backfill(listed_symbols(exchanges, cache_dir), cache_dir)
+        if found:
+            logger.info("Found %d companies that left the lists before they were tracked", found)
+        removals.update_news(cache_dir)
+    except Exception as exc:
+        logger.warning("Removed tickers not updated: %s", exc)
+
+
 def _holdings_enabled() -> bool:
     """Holdings need IBKR settings and a password protecting the page."""
     return ibkr_flex.configured() and bool(os.getenv("DASHBOARD_PASSWORD"))
@@ -467,7 +481,7 @@ def refresh_market_data(start: str = "2010-01-01", wait: bool = False) -> None:
     finally:
         with lock:
             _refreshing = False
-    steps = ([_refresh_market_scan] if _scan_enabled() else []) + \
+    steps = ([_refresh_market_scan, _update_removals] if _scan_enabled() else []) + \
         ([_refresh_holdings] if _holdings_enabled() else [])
     if wait:
         for step in steps:
@@ -667,6 +681,13 @@ def get_market():
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
                     "rows": rows[(page - 1) * size:page * size]})
+
+
+@app.route('/api/removals')
+def get_removals():
+    """Tickers that left the exchange lists, newest first, with headlines."""
+    rows = removals.recent(str(SCAN_RESULTS_FILE.parent))
+    return jsonify({"rows": rows, "trending": sum(1 for row in rows if row.get("trending"))})
 
 
 @app.route('/api/holdings')
