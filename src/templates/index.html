@@ -1182,7 +1182,8 @@
         // Real-time updates via WebSocket (Flask-SocketIO). The server pushes a
         // full dashboard snapshot on every 'data' event, which re-renders the
         // page; the HTTP fetch below is the fallback when the socket is slow.
-        const socket = io();
+        // The server does not support WebSockets; see dashboard.py.
+        const socket = io({ transports: ['polling'], upgrade: false });
         let socketDataCount = 0;
 
         socket.on('data', function(data) {
