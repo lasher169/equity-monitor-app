@@ -258,6 +258,46 @@
             overflow-x: auto;
         }
 
+        .removed-controls {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            margin-bottom: 10px;
+        }
+
+        .trend-flag {
+            display: inline-block;
+            margin-left: 6px;
+            padding: 1px 6px;
+            border-radius: 4px;
+            background: #fdf0d5;
+            color: #8a5300;
+            font-size: 11px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        #removed-table td {
+            vertical-align: top;
+        }
+
+        .news-list {
+            margin: 0;
+            padding-left: 16px;
+            min-width: 280px;
+            max-width: 520px;
+        }
+
+        .news-list li {
+            margin-bottom: 4px;
+        }
+
+        .news-meta {
+            color: #555555;
+            font-size: 12px;
+        }
+
         .pager {
             display: flex;
             align-items: center;
@@ -574,6 +614,42 @@
                 <button id="market-next">Next</button>
             </div>
         </div>
+
+        <div class="panel" id="removed-panel">
+            <div class="panel-title">
+                <span class="panel-icon">📭</span>
+                Removed from the lists <span id="removed-count"></span>
+            </div>
+            <div class="market-note">
+                Tickers that left the ASX, NASDAQ or NYSE list. The usual reasons are a name or code
+                change, a takeover, a move to another exchange, or delisting. Headlines come from
+                Google News and are a starting point, not a verdict; a same-day addition is only a
+                possible new code.
+            </div>
+            <div class="removed-controls">
+                <input type="checkbox" id="removed-trending">
+                <label for="removed-trending">Only those trending when removed (Stage 2 or a buy signal)</label>
+            </div>
+            <div class="market-note" id="removed-note" role="status"></div>
+            <div class="table-scroll">
+            <table id="removed-table">
+                <thead>
+                    <tr>
+                        <th>Removed</th>
+                        <th>Symbol</th>
+                        <th>Company</th>
+                        <th>Exchange</th>
+                        <th>Last stage</th>
+                        <th>Last signal</th>
+                        <th>Last close</th>
+                        <th>Possible new code</th>
+                        <th>News</th>
+                    </tr>
+                </thead>
+                <tbody></tbody>
+            </table>
+            </div>
+        </div>
     </div>
 
     <div id="symbol-modal" class="modal">
@@ -797,6 +873,78 @@
                 </tr>
             `).join('');
         }
+
+        let removedRows = [];
+
+        async function loadRemovals() {
+            try {
+                const data = await (await fetch('/api/removals')).json();
+                removedRows = data.rows || [];
+                const count = document.getElementById('removed-count');
+                count.textContent = removedRows.length
+                    ? `(${removedRows.length.toLocaleString()}${data.trending ? `, ${data.trending} trending` : ''})` : '';
+            } catch (error) {
+                console.error('Error fetching removals:', error);
+                return;
+            }
+            showRemovals();
+        }
+
+        function fmtDay(text) {
+            if (!text) return '—';
+            const day = new Date(text + 'T00:00:00');
+            return day.toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
+        }
+
+        function safeLink(url) {
+            return /^https?:\/\//i.test(url || '') ? url : '#';
+        }
+
+        function newsCell(news, checked) {
+            if (!news || !news.length) {
+                return checked ? 'No headlines found' : 'Looking for news…';
+            }
+            const item = n => `
+                <li><a href="${escapeHtml(safeLink(n.link))}" target="_blank" rel="noopener noreferrer">${escapeHtml(n.title)}</a>
+                    <span class="news-meta">${n.published ? fmtDay(n.published) : ''}${n.source ? ' · ' + escapeHtml(n.source) : ''}</span></li>`;
+            const more = news.slice(3);
+            return `<ul class="news-list">${news.slice(0, 3).map(item).join('')}</ul>`
+                + (more.length ? `<details><summary class="news-meta">${more.length} more</summary>
+                    <ul class="news-list">${more.map(item).join('')}</ul></details>` : '');
+        }
+
+        function showRemovals() {
+            const trendingOnly = document.getElementById('removed-trending').checked;
+            const rows = removedRows.filter(r => !trendingOnly || r.trending);
+            const note = document.getElementById('removed-note');
+            note.textContent = removedRows.length ? ''
+                : 'No ticker has left the lists since the app started keeping track.';
+            if (removedRows.length && !rows.length) note.textContent = 'None of them was trending when removed.';
+            document.getElementById('removed-table').hidden = !rows.length;
+            document.querySelector('#removed-table tbody').innerHTML = rows.map(r => {
+                const last = r.last || {};
+                const when = r.last_seen
+                    ? `By ${fmtDay(r.removed)}<br><span class="news-meta">last seen week of ${fmtDay(r.last_seen)}</span>`
+                    : fmtDay(r.removed);
+                const next = (r.possible_new || []).map(n =>
+                    `<span class="symbol-name">${escapeHtml(n.symbol)}</span> <span class="news-meta">${escapeHtml(n.name)}</span>`
+                ).join('<br>') || '—';
+                return `
+                <tr>
+                    <td>${when}</td>
+                    <td><span class="symbol-name">${escapeHtml(r.symbol)}</span>${r.trending ? '<span class="trend-flag">Was trending</span>' : ''}</td>
+                    <td>${escapeHtml(r.name)}</td>
+                    <td>${escapeHtml(r.exchange)}</td>
+                    <td class="${stageClass(last.stage)}">${stageLabel(last.stage)}</td>
+                    <td>${last.signal === 'BUY' ? '<strong>BUY</strong>' : (last.signal ? escapeHtml(last.signal) : '—')}</td>
+                    <td class="price">${marketPrice(last.price)}</td>
+                    <td>${next}</td>
+                    <td>${newsCell(r.news, r.news_checks)}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        document.getElementById('removed-trending').addEventListener('change', showRemovals);
 
         let marketPage = 1;
         let marketRequest = 0;
@@ -1047,6 +1195,8 @@
         fetchData();
         loadHoldings();
         setInterval(loadHoldings, 60000);
+        loadRemovals();
+        setInterval(loadRemovals, 600000);
     </script>
 </body>
 </html>

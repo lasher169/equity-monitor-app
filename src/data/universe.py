@@ -24,8 +24,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 
 try:
     from logger import get_logger
+    from data import removals
 except ImportError:  # pragma: no cover - used when imported from the repo root
     from src.logger import get_logger
+    from src.data import removals
 
 logger = get_logger("universe")
 
@@ -299,22 +301,54 @@ def _listing(label: str, url: str, filename: str, parse: Callable[[str], List[di
         logger.warning("%s list has %d entries but the saved one has %d; using the saved list",
                        label, len(rows), len(saved))
         return _sanitise_symbols(saved, label)
-    _write_text(path, text)
-    rows = _sanitise_symbols(rows, label)
     if saved:
-        _log_changes(label, saved, rows)
-    return rows
+        _record_changes(label, saved, rows, cache_dir)
+    _write_text(path, text)
+    return _sanitise_symbols(rows, label)
 
 
-def _log_changes(label: str, saved: List[dict], rows: List[dict]) -> None:
-    """Log which companies joined or left an exchange's list."""
-    before, after = ({row["symbol"] for row in group if _SYMBOL_PATTERN.match(row["symbol"])
-                      and is_common_stock(row)} for group in (saved, rows))
+def _companies(rows: Sequence[dict]) -> Dict[str, dict]:
+    """The ordinary shares in a parsed list, by symbol."""
+    return {row["symbol"].strip(): row for row in rows
+            if _SYMBOL_PATTERN.match(row["symbol"].strip()) and is_common_stock(row)}
+
+
+def _record_changes(label: str, saved: List[dict], rows: List[dict], cache_dir: str) -> None:
+    """Log which companies joined or left an exchange's list, and save removals.
+
+    Only a company whose ticker has gone from the list altogether counts as
+    removed; one that is still listed but no longer passes the share filter
+    has not left the exchange.
+    """
+    before, after = _companies(saved), _companies(rows)
+    listed_before = {row["symbol"].strip() for row in saved}
+    listed_now = {row["symbol"].strip() for row in rows}
+    added = [after[symbol] for symbol in sorted(after) if symbol not in listed_before]
+    removed = [before[symbol] for symbol in sorted(before) if symbol not in listed_now]
     logger.info("%s list checked: %d companies, %d added, %d removed",
-                label, len(after), len(after - before), len(before - after))
-    for change, symbols in (("added", after - before), ("removed", before - after)):
-        if symbols:
-            logger.info("%s %s: %s", label, change, ", ".join(sorted(symbols)))
+                label, len(after), len(added), len(removed))
+    for change, group in (("added", added), ("removed", removed)):
+        if group:
+            logger.info("%s %s: %s", label, change, ", ".join(row["symbol"] for row in group))
+    try:
+        removals.record(label, removed, added, cache_dir)
+    except Exception as exc:
+        logger.warning("Could not save the %s removals: %s", label, exc)
+
+
+def listed_symbols(exchanges: Sequence[str] = EXCHANGE_ORDER,
+                   cache_dir: str = DEFAULT_CACHE_DIR) -> Dict[str, set]:
+    """Every symbol on each exchange's saved list, before any filtering."""
+    sources = {"NASDAQ": (NASDAQ_LISTED_CACHE, _parse_nasdaq_listed),
+               "NYSE": (OTHER_LISTED_CACHE, _parse_other_listed),
+               "ASX": (ASX_LISTED_CACHE, _parse_asx_listed)}
+    listed = {}
+    for name in exchanges:
+        name = name.strip().upper()
+        path = _cache_path(cache_dir, sources[name][0]) if name in sources else ""
+        if path and os.path.exists(path):
+            listed[name] = {row["symbol"].strip() for row in sources[name][1](_read_text(path))}
+    return listed
 
 
 def refresh_listings(exchanges: Sequence[str] = EXCHANGE_ORDER,

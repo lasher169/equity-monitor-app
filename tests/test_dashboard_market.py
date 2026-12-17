@@ -118,6 +118,7 @@ def steps(monkeypatch):
         time_module.sleep(0.05)  # a background step would let the next one start now
         done.append("prices done")
     monkeypatch.setattr(dashboard, "_refresh_market_scan", scan)
+    monkeypatch.setattr(dashboard, "_update_removals", lambda: done.append("removals"))
     monkeypatch.setattr(dashboard, "_refresh_holdings", lambda: done.append("holdings"))
     return done
 
@@ -127,7 +128,7 @@ def test_weekly_update_runs_each_step_after_the_last(steps, monkeypatch):
     monkeypatch.setattr(dashboard, "_missing_prices", lambda: (0, 100))
     dashboard._weekly_update(sleep=lambda seconds: steps.append("wait"))
     assert steps == ["lists", "index ^AXJO", "index ^GSPC",
-                     "start prices", "prices done", "holdings"]
+                     "start prices", "prices done", "removals", "holdings"]
 
 
 def test_prices_are_retried_hourly_while_yahoo_is_not_answering(steps, monkeypatch):
