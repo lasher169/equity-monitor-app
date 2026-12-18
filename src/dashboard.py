@@ -22,7 +22,7 @@ from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, pending, update_cache
 from data import ibkr_flex
 from data.signal_history import save_week
-from data import removals
+from data import industries, removals
 from data.universe import listed_symbols, refresh_listings
 from data.equity_data import (
     AU_INDEX_SYMBOL,
@@ -347,6 +347,30 @@ def _set_scan_status(text: str) -> None:
     socketio.emit('scan_status', text)
 
 
+def _attach_industries(rows: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Add each company's sector and industry to the scan rows, in place."""
+    try:
+        exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        known = industries.industry_map(get_companies(exchanges), str(SCAN_RESULTS_FILE.parent))
+    except Exception as exc:
+        logger.warning("Industries not loaded: %s", exc)
+        return
+    with lock:
+        for row in scan_results if rows is None else rows:
+            row["sector"], row["industry"] = known.get(row["symbol"], (None, None))
+
+
+def _update_industries() -> None:
+    """Look up US industries that are unknown or old, then show them."""
+    try:
+        exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        us = [row["symbol"] for row in get_companies(exchanges) if row["exchange"] != "ASX"]
+        if industries.update_us(us, str(SCAN_RESULTS_FILE.parent)):
+            _attach_industries()
+    except Exception as exc:
+        logger.warning("Industries not updated: %s", exc)
+
+
 def _load_saved_scan() -> None:
     """Show the previous scan until a new one is ready."""
     try:
@@ -356,6 +380,7 @@ def _load_saved_scan() -> None:
     with lock:
         if not scan_results:
             scan_results.extend(saved)
+    _attach_industries()
     logger.info("Loaded %d saved scan results", len(saved))
 
 
@@ -372,6 +397,7 @@ def _scan_cached(companies: List[dict]) -> None:
     ranked = [result.to_dict() for result in rank_results(results)]
     if not ranked:
         return
+    _attach_industries(ranked)
     with lock:
         scan_results[:] = ranked
     SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -488,7 +514,8 @@ def refresh_market_data(start: str = "2010-01-01", wait: bool = False) -> None:
         with lock:
             _refreshing = False
     steps = ([_refresh_market_scan, _update_removals] if _scan_enabled() else []) + \
-        ([_refresh_holdings] if _holdings_enabled() else [])
+        ([_refresh_holdings] if _holdings_enabled() else []) + \
+        ([_update_industries] if _scan_enabled() else [])
     if wait:
         for step in steps:
             step()
@@ -672,13 +699,16 @@ def get_market():
     """One page of scanned companies, best first.
 
     Query: ``q`` (ticker or name), ``exchange``, ``stage``, ``signal``,
-    ``page`` (from 1) and ``size``.
+    ``sector``, ``page`` (from 1) and ``size``. The reply also lists the
+    sectors found on the chosen exchange, for the filter.
     """
     query = request.args.get("q", "").strip().upper()
-    wanted = {key: request.args.get(key, "") for key in ("exchange", "stage", "signal")}
+    wanted = {key: request.args.get(key, "") for key in ("exchange", "stage", "signal", "sector")}
     size = min(MAX_PAGE_SIZE, max(1, request.args.get("size", 50, type=int)))
     with lock:
         rows = list(scan_results)
+    sectors = sorted({row["sector"] for row in rows if row.get("sector")
+                      and (not wanted["exchange"] or row.get("exchange") == wanted["exchange"])})
     rows = [row for row in rows
             if all(not value or row.get(key) == value for key, value in wanted.items())
             and (not query or query in row["symbol"].upper()
@@ -686,7 +716,7 @@ def get_market():
     pages = max(1, -(-len(rows) // size))
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
-                    "rows": rows[(page - 1) * size:page * size]})
+                    "sectors": sectors, "rows": rows[(page - 1) * size:page * size]})
 
 
 @app.route('/api/removals')

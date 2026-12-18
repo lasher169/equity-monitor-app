@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 HISTORY_DIR = Path("data_cache") / "signal_history"
-FIELDS = ("symbol", "name", "exchange", "stage", "signal", "price", "stop",
+FIELDS = ("symbol", "name", "exchange", "sector", "industry", "stage", "signal", "price", "stop",
           "volume_multiple", "mansfield_rs", "ma_slope", "turnover",
           "week_ending", "market_stage", "reasons")
 

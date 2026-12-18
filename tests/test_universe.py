@@ -148,7 +148,8 @@ def test_parse_asx_listed_skips_the_title_lines():
             'Company name,ASX code,GICS industry group\n"BHP GROUP LIMITED","BHP","Materials"\n')
 
     assert _parse_asx_listed(text) == [
-        {"symbol": "BHP.AX", "name": "BHP GROUP LIMITED", "exchange": "ASX"}]
+        {"symbol": "BHP.AX", "name": "BHP GROUP LIMITED", "exchange": "ASX",
+         "industry": "Materials"}]
     assert _parse_asx_listed("<html>error</html>") == []
 
 

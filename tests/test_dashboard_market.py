@@ -119,6 +119,7 @@ def steps(monkeypatch):
         done.append("prices done")
     monkeypatch.setattr(dashboard, "_refresh_market_scan", scan)
     monkeypatch.setattr(dashboard, "_update_removals", lambda: done.append("removals"))
+    monkeypatch.setattr(dashboard, "_update_industries", lambda: done.append("industries"))
     monkeypatch.setattr(dashboard, "_refresh_holdings", lambda: done.append("holdings"))
     return done
 
@@ -128,7 +129,7 @@ def test_weekly_update_runs_each_step_after_the_last(steps, monkeypatch):
     monkeypatch.setattr(dashboard, "_missing_prices", lambda: (0, 100))
     dashboard._weekly_update(sleep=lambda seconds: steps.append("wait"))
     assert steps == ["lists", "index ^AXJO", "index ^GSPC",
-                     "start prices", "prices done", "removals", "holdings"]
+                     "start prices", "prices done", "removals", "holdings", "industries"]
 
 
 def test_prices_are_retried_hourly_while_yahoo_is_not_answering(steps, monkeypatch):
@@ -159,3 +160,13 @@ def test_weekly_chart_has_the_30_and_10_week_averages(monkeypatch):
     assert rows[-1][2] == pytest.approx(25.5)  # mean of 11..40
     assert rows[8][3] is None and rows[9][3] == pytest.approx(5.5)  # mean of 1..10
     assert rows[-1][3] == pytest.approx(35.5)  # mean of 31..40
+
+
+def test_industry_filter_and_list(client, monkeypatch):
+    rows = dashboard.scan_results
+    for i, row in enumerate(rows):
+        row["sector"] = "Materials" if row["exchange"] == "ASX" else ("Technology" if i % 4 == 0 else None)
+    data = client.get("/api/market?sector=Materials").get_json()
+    assert data["total"] == 60
+    assert client.get("/api/market").get_json()["sectors"] == ["Materials", "Technology"]
+    assert client.get("/api/market?exchange=NYSE").get_json()["sectors"] == ["Technology"]

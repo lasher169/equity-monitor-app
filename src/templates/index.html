@@ -600,6 +600,9 @@
                     <option value="STAGE_3">Stage 3 (Top)</option>
                     <option value="STAGE_4">Stage 4 (Declining)</option>
                 </select>
+                <select id="market-sector" aria-label="Industry">
+                    <option value="">All industries</option>
+                </select>
                 <select id="market-signal" aria-label="Signal">
                     <option value="">All signals</option>
                     <option value="BUY">BUY only</option>
@@ -617,6 +620,7 @@
                         <th>Symbol</th>
                         <th>Company</th>
                         <th>Exchange</th>
+                        <th>Industry</th>
                         <th>Stage</th>
                         <th>Signal</th>
                         <th>Weekly close</th>
@@ -627,7 +631,7 @@
                     </tr>
                 </thead>
                 <tbody>
-                    <tr><td colspan="10" class="loading">Loading...</td></tr>
+                    <tr><td colspan="11" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
             </div>
@@ -1014,6 +1018,26 @@
             document.getElementById('scan-status').textContent = text ? text + '…' : '';
         }
 
+        function industryCell(r) {
+            if (!r.industry && !r.sector) return '<span class="news-meta">—</span>';
+            if (!r.sector || r.sector === r.industry) return escapeHtml(r.industry || r.sector);
+            return `${escapeHtml(r.industry || '—')}<br><span class="news-meta">${escapeHtml(r.sector)}</span>`;
+        }
+
+        function fillSectors(sectors) {
+            const select = document.getElementById('market-sector');
+            const chosen = select.value;
+            const current = Array.from(select.options).slice(1).map(o => o.value);
+            if (current.join('|') === sectors.join('|')) return;
+            select.innerHTML = '<option value="">All industries</option>' + sectors.map(s =>
+                `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+            if (chosen && !sectors.includes(chosen)) {
+                select.insertAdjacentHTML('beforeend',
+                    `<option value="${escapeHtml(chosen)}">${escapeHtml(chosen)}</option>`);
+            }
+            select.value = chosen;
+        }
+
         async function loadMarket() {
             const request = ++marketRequest;
             const params = new URLSearchParams({
@@ -1021,6 +1045,7 @@
                 exchange: document.getElementById('market-exchange').value,
                 stage: document.getElementById('market-stage').value,
                 signal: document.getElementById('market-signal').value,
+                sector: document.getElementById('market-sector').value,
                 page: marketPage,
             });
             let data;
@@ -1031,6 +1056,7 @@
                 return;
             }
             if (request !== marketRequest) return;  // a newer search has started
+            fillSectors(data.sectors || []);
             marketPage = data.page;
             document.getElementById('market-page').textContent =
                 `Page ${data.page} of ${data.pages} (${data.total.toLocaleString()} companies)`;
@@ -1039,7 +1065,7 @@
 
             const tbody = document.querySelector('#market-table tbody');
             if (data.rows.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="10" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="11" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
                 return;
             }
             tbody.innerHTML = data.rows.map(r => {
@@ -1051,6 +1077,7 @@
                         <td><span class="symbol-name">${escapeHtml(r.symbol)}</span></td>
                         <td>${escapeHtml(r.name)}</td>
                         <td>${escapeHtml(r.exchange)}</td>
+                        <td>${industryCell(r)}</td>
                         <td class="${stageClass(r.stage)}">${stageLabel(r.stage)}</td>
                         <td class="${r.signal === 'BUY' ? 'positive' : 'neutral'}">${signalLabel(r)}</td>
                         <td class="price">${marketPrice(r.price)}</td>
@@ -1250,7 +1277,7 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(searchMarket, 250);
         });
-        ['market-exchange', 'market-stage', 'market-signal'].forEach(
+        ['market-exchange', 'market-stage', 'market-signal', 'market-sector'].forEach(
             id => document.getElementById(id).addEventListener('change', searchMarket));
         document.getElementById('market-prev').addEventListener('click', () => { marketPage--; loadMarket(); });
         document.getElementById('market-next').addEventListener('click', () => { marketPage++; loadMarket(); });
