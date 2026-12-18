@@ -425,6 +425,24 @@
             color: #0b5cad;
         }
 
+        .chart-ranges {
+            display: flex;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+
+        .chart-ranges button {
+            background: #ffffff;
+            color: #0b5cad;
+            border: 1px solid #0b5cad;
+            padding: 4px 10px;
+        }
+
+        .chart-ranges button.active {
+            background: #0b5cad;
+            color: #ffffff;
+        }
+
         .chart-container {
             position: relative;
             width: 100%;
@@ -682,9 +700,16 @@
                 </div>
             </div>
 
+            <div class="chart-ranges" role="group" aria-label="Chart range">
+                <button type="button" data-weeks="52">1 year</button>
+                <button type="button" data-weeks="156">3 years</button>
+                <button type="button" data-weeks="260">5 years</button>
+                <button type="button" data-weeks="0">All</button>
+            </div>
             <div class="chart-container">
                 <canvas id="priceChart"></canvas>
             </div>
+            <div class="market-note" id="chart-note"></div>
         </div>
     </div>
 
@@ -1057,6 +1082,92 @@
         }
 
         let priceChart = null;
+        let chartData = null;
+        let chartWeeks = 156;
+
+        function drawChart(weeks) {
+            chartWeeks = weeks;
+            document.querySelectorAll('.chart-ranges button').forEach(button =>
+                button.classList.toggle('active', Number(button.dataset.weeks) === weeks));
+            const weekly = (chartData && chartData.weekly) || [];
+            const daily = (chartData && chartData.price_history) || [];
+            const note = document.getElementById('chart-note');
+            let labels, datasets;
+            if (weekly.length) {
+                const rows = weeks ? weekly.slice(-weeks) : weekly;
+                labels = rows.map(r => r[0]);
+                datasets = [{
+                    label: 'Weekly close',
+                    data: rows.map(r => r[1]),
+                    borderColor: '#0b5cad',
+                    backgroundColor: 'rgba(11, 92, 173, 0.08)',
+                    borderWidth: 2,
+                    fill: true,
+                    tension: 0.1,
+                    pointRadius: 0,
+                }, {
+                    label: `${chartData.ma_weeks}-week moving average`,
+                    data: rows.map(r => r[2]),
+                    borderColor: '#d9822b',
+                    borderWidth: 2,
+                    fill: false,
+                    tension: 0.1,
+                    pointRadius: 0,
+                    spanGaps: false,
+                }];
+                note.textContent = 'Completed weeks only, as the stages use them. Price above a rising '
+                    + 'average is Stage 2; below a falling one is Stage 4.';
+            } else {
+                labels = daily.map(ph => ph[0].slice(0, 10));
+                datasets = [{
+                    label: 'Daily close',
+                    data: daily.map(ph => parseFloat(ph[1])),
+                    borderColor: '#0b5cad',
+                    backgroundColor: 'rgba(11, 92, 173, 0.08)',
+                    borderWidth: 2,
+                    fill: true,
+                    tension: 0.2,
+                    pointRadius: 0,
+                }];
+                note.textContent = 'No weekly prices saved yet, so the moving average cannot be shown.';
+            }
+
+            if (priceChart) priceChart.destroy();
+            const priceCtx = document.getElementById('priceChart').getContext('2d');
+            priceChart = new Chart(priceCtx, {
+                type: 'line',
+                data: { labels, datasets },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    plugins: {
+                        legend: { labels: { color: '#111111' } },
+                        tooltip: {
+                            callbacks: {
+                                label: item => item.parsed.y == null ? null
+                                    : `${item.dataset.label}: ${marketPrice(item.parsed.y)}`,
+                            }
+                        }
+                    },
+                    scales: {
+                        y: {
+                            ticks: { color: '#555555' },
+                            grid: { color: '#e0e0e0' },
+                            border: { display: false }
+                        },
+                        x: {
+                            ticks: { color: '#555555', maxTicksLimit: 12 },
+                            grid: { color: '#e0e0e0' },
+                            border: { display: false }
+                        }
+                    }
+                }
+            });
+        }
+
+        document.querySelectorAll('.chart-ranges button').forEach(button =>
+            button.addEventListener('click', () => drawChart(Number(button.dataset.weeks))));
 
         function closeSymbolModal() {
             document.getElementById('symbol-modal').classList.remove('show');
@@ -1074,7 +1185,6 @@
                 }
 
                 const sym = data.symbol;
-                const priceHistory = data.price_history;
 
                 document.getElementById('modal-title').textContent = productId;
                 document.getElementById('modal-price').textContent = fmtPrice(sym.price);
@@ -1090,48 +1200,8 @@
                 document.getElementById('modal-high-low').textContent =
                     `${fmtPrice(sym.week52_high)} / ${fmtPrice(sym.week52_low)}`;
 
-                const labels = priceHistory.map(ph => ph[0].slice(0, 10));
-                const prices = priceHistory.map(ph => parseFloat(ph[1]));
-
-                if (priceChart) priceChart.destroy();
-                const priceCtx = document.getElementById('priceChart').getContext('2d');
-                priceChart = new Chart(priceCtx, {
-                    type: 'line',
-                    data: {
-                        labels: labels,
-                        datasets: [{
-                            label: 'Daily close',
-                            data: prices,
-                            borderColor: '#0b5cad',
-                            backgroundColor: 'rgba(11, 92, 173, 0.08)',
-                            borderWidth: 2,
-                            fill: true,
-                            tension: 0.2,
-                            pointRadius: 0,
-                        }]
-                    },
-                    options: {
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                            legend: {
-                                labels: { color: '#111111' }
-                            }
-                        },
-                        scales: {
-                            y: {
-                                ticks: { color: '#555555' },
-                                grid: { color: '#e0e0e0' },
-                                border: { display: false }
-                            },
-                            x: {
-                                ticks: { color: '#555555' },
-                                grid: { color: '#e0e0e0' },
-                                border: { display: false }
-                            }
-                        }
-                    }
-                });
+                chartData = data;
+                drawChart(chartWeeks);
 
                 document.getElementById('symbol-modal').classList.add('show');
             } catch (error) {

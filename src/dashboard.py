@@ -30,8 +30,10 @@ from data.equity_data import (
     fetch_daily_ohlcv,
     fetch_weekly_ohlcv,
     load_daily_ohlcv,
+    load_weekly_ohlcv,
 )
 from strategy.holdings import review_holdings
+from strategy.indicators import Indicators
 from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
@@ -721,11 +723,31 @@ def get_symbol(product_id):
         history = [(bar["time"], bar["close"])
                    for bar in load_daily_ohlcv(product_id, HISTORY_START)]
     prices = [(t.isoformat(), p) for t, p in _downsample(history, MAX_CHART_POINTS)]
-    
+
     return jsonify({
         'symbol': sym,
-        'price_history': prices
+        'price_history': prices,
+        'weekly': _weekly_chart(product_id),
+        'ma_weeks': WeinsteinStrategy().ma_period,
     })
+
+
+def _weekly_chart(symbol: str) -> List[List[Any]]:
+    """Completed weekly closes with the 30-week average, as the stages use them.
+
+    Returns:
+        [week, close, average] rows, oldest first; the average is None until
+        thirty weeks have passed. Empty when no prices are saved.
+    """
+    try:
+        bars = load_weekly_ohlcv(symbol, HISTORY_START)
+    except Exception as exc:
+        logger.warning("Weekly chart unavailable for %s: %s", symbol, exc)
+        return []
+    closes = [float(bar["close"]) for bar in bars]
+    average = Indicators.sma(closes, WeinsteinStrategy().ma_period)
+    return [[bar["time"].date().isoformat(), close, None if ma is None else round(ma, 6)]
+            for bar, close, ma in zip(bars, closes, average)]
 
 
 def _update_schedule() -> Tuple[int, _dt.time, ZoneInfo]:
