@@ -729,15 +729,21 @@ def get_symbol(product_id):
         'price_history': prices,
         'weekly': _weekly_chart(product_id),
         'ma_weeks': WeinsteinStrategy().ma_period,
+        'short_ma_weeks': SHORT_MA_WEEKS,
     })
+
+
+#: Weeks in the faster average drawn on the chart for context. Weinstein
+#: mentions it for traders; the app's rules do not use it.
+SHORT_MA_WEEKS = 10
 
 
 def _weekly_chart(symbol: str) -> List[List[Any]]:
     """Completed weekly closes with the 30-week average, as the stages use them.
 
     Returns:
-        [week, close, average] rows, oldest first; the average is None until
-        thirty weeks have passed. Empty when no prices are saved.
+        [week, close, average, short average] rows, oldest first; each average
+        is None until enough weeks have passed. Empty when no prices are saved.
     """
     try:
         bars = load_weekly_ohlcv(symbol, HISTORY_START)
@@ -746,8 +752,10 @@ def _weekly_chart(symbol: str) -> List[List[Any]]:
         return []
     closes = [float(bar["close"]) for bar in bars]
     average = Indicators.sma(closes, WeinsteinStrategy().ma_period)
-    return [[bar["time"].date().isoformat(), close, None if ma is None else round(ma, 6)]
-            for bar, close, ma in zip(bars, closes, average)]
+    short = Indicators.sma(closes, SHORT_MA_WEEKS)
+    rounded = lambda value: None if value is None else round(value, 6)
+    return [[bar["time"].date().isoformat(), close, rounded(ma), rounded(fast)]
+            for bar, close, ma, fast in zip(bars, closes, average, short)]
 
 
 def _update_schedule() -> Tuple[int, _dt.time, ZoneInfo]:
