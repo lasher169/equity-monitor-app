@@ -568,7 +568,8 @@ def _parse_asx_listed(text: str) -> List[dict]:
     if start is None:
         return []
     return [{"symbol": f"{row['ASX code'].strip()}.AX",
-             "name": row["Company name"].strip(), "exchange": "ASX"}
+             "name": row["Company name"].strip(), "exchange": "ASX",
+             "industry": (row.get("GICS industry group") or "").strip()}
             for row in csv.DictReader(lines[start:]) if row.get("ASX code")]
 
 
