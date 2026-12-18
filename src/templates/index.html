@@ -1114,9 +1114,21 @@
                     tension: 0.1,
                     pointRadius: 0,
                     spanGaps: false,
+                }, {
+                    label: `${chartData.short_ma_weeks}-week average (context only)`,
+                    data: rows.map(r => r[3]),
+                    borderColor: '#8a8f98',
+                    borderWidth: 1.5,
+                    borderDash: [5, 4],
+                    fill: false,
+                    tension: 0.1,
+                    pointRadius: 0,
+                    spanGaps: false,
                 }];
-                note.textContent = 'Completed weeks only, as the stages use them. Price above a rising '
-                    + 'average is Stage 2; below a falling one is Stage 4.';
+                note.textContent = `Completed weeks only, as the stages use them. Price above a rising `
+                    + `${chartData.ma_weeks}-week average is Stage 2; below a falling one is Stage 4. `
+                    + `The ${chartData.short_ma_weeks}-week line reacts sooner and is shown for timing `
+                    + `context only; the app's stages, signals and stops do not use it.`;
             } else {
                 labels = daily.map(ph => ph[0].slice(0, 10));
                 datasets = [{
