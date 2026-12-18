@@ -145,3 +145,15 @@ def test_retries_stop_after_six_hours(steps, monkeypatch):
     waits = []
     dashboard._weekly_update(sleep=waits.append)
     assert len(waits) == dashboard.MISSING_RETRIES
+
+
+def test_weekly_chart_has_the_30_week_average(monkeypatch):
+    weeks = [{"time": datetime(2026, 1, 2) + dashboard.timedelta(weeks=i), "close": float(i + 1)}
+             for i in range(40)]
+    monkeypatch.setattr(dashboard, "load_weekly_ohlcv", lambda symbol, start: weeks)
+
+    rows = dashboard._weekly_chart("AAA")
+
+    assert len(rows) == 40 and rows[0] == ["2026-01-02", 1.0, None]
+    assert rows[28][2] is None and rows[29][2] == pytest.approx(15.5)  # mean of 1..30
+    assert rows[-1][2] == pytest.approx(25.5)  # mean of 11..40
