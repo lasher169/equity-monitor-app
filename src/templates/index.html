@@ -230,6 +230,61 @@
             font-size: 13px;
         }
 
+        .graham-filter {
+            position: relative;
+        }
+
+        .graham-filter summary {
+            padding: 10px;
+            background: #ffffff;
+            border: 1px solid #cccccc;
+            border-radius: 5px;
+            color: #111111;
+            font-size: 13px;
+            cursor: pointer;
+            list-style: none;
+            white-space: nowrap;
+        }
+
+        .graham-filter summary::after {
+            content: " ▾";
+            color: #555555;
+        }
+
+        .graham-filter .graham-options {
+            position: absolute;
+            z-index: 10;
+            top: calc(100% + 4px);
+            left: 0;
+            min-width: 300px;
+            padding: 10px 12px;
+            background: #ffffff;
+            border: 1px solid #cccccc;
+            border-radius: 5px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+            font-size: 13px;
+        }
+
+        .graham-options label {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            padding: 4px 0;
+            cursor: pointer;
+        }
+
+        .graham-options .graham-hint {
+            color: #555555;
+            font-size: 12px;
+            margin-bottom: 6px;
+        }
+
+        .graham-options button {
+            margin-top: 6px;
+            padding: 4px 10px;
+            font-size: 12px;
+        }
+
         button:disabled {
             background: #999999;
             cursor: default;
@@ -603,12 +658,20 @@
                 <select id="market-sector" aria-label="Industry">
                     <option value="">All industries</option>
                 </select>
-                <select id="market-graham" aria-label="Graham tests passed">
-                    <option value="">Any Graham score</option>
-                    <option value="7">Graham: all 7 tests</option>
-                    <option value="6">Graham: 6 or more</option>
-                    <option value="5">Graham: 5 or more</option>
-                </select>
+                <details class="graham-filter" id="market-graham">
+                    <summary>Graham: any</summary>
+                    <div class="graham-options">
+                        <div class="graham-hint">Show companies passing every ticked test</div>
+                        <label><input type="checkbox" value="0"> P/E at most 15</label>
+                        <label><input type="checkbox" value="1"> P/B at most 1.5, or P/E × P/B at most 22.5</label>
+                        <label><input type="checkbox" value="2"> Current ratio at least 2</label>
+                        <label><input type="checkbox" value="3"> Long-term debt at most net current assets</label>
+                        <label><input type="checkbox" value="4"> Profit every year</label>
+                        <label><input type="checkbox" value="5"> Dividends every year for 20 years</label>
+                        <label><input type="checkbox" value="6"> Earnings grew at least 3% a year</label>
+                        <button type="button" id="market-graham-clear">Clear</button>
+                    </div>
+                </details>
                 <select id="market-signal" aria-label="Signal">
                     <option value="">All signals</option>
                     <option value="BUY">BUY only</option>
@@ -618,7 +681,7 @@
                 <span id="scan-status" role="status"></span>
                 <span id="no-buys" hidden>No buy signals: neither market is in Stage 2, and the rules only buy in a rising market.</span>
                 Buy signals come first, then Stage 2 by relative strength. Figures are for the last completed week.
-                Graham is how many of Benjamin Graham's seven tests for the defensive investor a company passes; hover over it for each test.
+                Graham is how many of Benjamin Graham's seven tests for the defensive investor a company passes; hover over it for each test, or tick tests in the Graham filter to show only companies that pass them.
             </div>
             <div class="table-scroll">
             <table id="market-table">
@@ -1042,6 +1105,18 @@
             return `<span class="${tone}" title="${escapeHtml(detail).replace(/"/g, '&quot;')}">${r.graham_score}/7</span>${pe}`;
         }
 
+        function grahamTicked() {
+            return Array.from(document.querySelectorAll('#market-graham input:checked'))
+                .map(box => box.value);
+        }
+
+        function grahamChanged() {
+            const count = grahamTicked().length;
+            document.querySelector('#market-graham summary').textContent =
+                count ? `Graham: ${count} test${count === 1 ? '' : 's'}` : 'Graham: any';
+            searchMarket();
+        }
+
         function fillSectors(sectors) {
             const select = document.getElementById('market-sector');
             const chosen = select.value;
@@ -1064,7 +1139,7 @@
                 stage: document.getElementById('market-stage').value,
                 signal: document.getElementById('market-signal').value,
                 sector: document.getElementById('market-sector').value,
-                graham: document.getElementById('market-graham').value,
+                graham_tests: grahamTicked().join(','),
                 page: marketPage,
             });
             let data;
@@ -1297,8 +1372,18 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(searchMarket, 250);
         });
-        ['market-exchange', 'market-stage', 'market-signal', 'market-sector', 'market-graham'].forEach(
+        ['market-exchange', 'market-stage', 'market-signal', 'market-sector'].forEach(
             id => document.getElementById(id).addEventListener('change', searchMarket));
+        document.querySelectorAll('#market-graham input').forEach(
+            box => box.addEventListener('change', grahamChanged));
+        document.getElementById('market-graham-clear').addEventListener('click', () => {
+            document.querySelectorAll('#market-graham input').forEach(box => { box.checked = false; });
+            grahamChanged();
+        });
+        document.addEventListener('click', event => {
+            const menu = document.getElementById('market-graham');
+            if (menu.open && !menu.contains(event.target)) menu.open = false;
+        });
         document.getElementById('market-prev').addEventListener('click', () => { marketPage--; loadMarket(); });
         document.getElementById('market-next').addEventListener('click', () => { marketPage++; loadMarket(); });
 

@@ -38,13 +38,23 @@ def test_filters_and_search(client, query, total):
     assert client.get("/api/market?" + query).get_json()["total"] == total
 
 
-def test_graham_filter_keeps_companies_passing_enough_tests(client):
-    for i, row in enumerate(dashboard.scan_results[:10]):
-        row["graham_score"] = i % 8  # 0..7; the rest were never scored
-    data = client.get("/api/market?graham=5").get_json()
-    assert sorted(row["graham_score"] for row in data["rows"]) == [5, 6, 7]
-    assert client.get("/api/market?graham=7").get_json()["total"] == 1
-    assert client.get("/api/market?graham=0").get_json()["total"] == 120
+def test_graham_filter_keeps_companies_passing_every_ticked_test(client):
+    def tests(*passed):
+        return [[f"Test {i}", value, ""] for i, value in enumerate(passed)]
+    rows = dashboard.scan_results
+    rows[0]["graham_tests"] = tests(True, True, True, True, True, True, True)
+    rows[1]["graham_tests"] = tests(True, False, None, True, True, True, True)
+    rows[2]["graham_tests"] = tests(False, True, True, True, True, True, True)
+
+    def symbols(ticked):
+        data = client.get("/api/market?graham_tests=" + ticked).get_json()
+        return sorted(row["symbol"] for row in data["rows"])
+
+    assert symbols("0") == ["S0", "S1.AX"]
+    assert symbols("0,1") == ["S0"]
+    assert symbols("2") == ["S0", "S2"]  # unknown is not passed
+    assert symbols("1,2,3") == ["S0", "S2"]
+    assert client.get("/api/market?graham_tests=").get_json()["total"] == 120
 
 
 def test_bad_paging_values_are_clamped(client):

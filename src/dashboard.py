@@ -732,18 +732,25 @@ def get_data():
     return jsonify(get_dashboard_data())
 
 
+def _passes_graham(row: Dict[str, Any], wanted: List[int]) -> bool:
+    """Whether the row passes every wanted Graham test (by number, from 0)."""
+    tests = row.get("graham_tests") or []
+    return all(test < len(tests) and tests[test][1] is True for test in wanted)
+
+
 @app.route('/api/market')
 def get_market():
     """One page of scanned companies, best first.
 
     Query: ``q`` (ticker or name), ``exchange``, ``stage``, ``signal``,
-    ``sector``, ``graham`` (fewest Graham tests passed), ``page`` (from 1)
-    and ``size``. The reply also lists the sectors found on the chosen
+    ``sector``, ``graham_tests`` (comma-separated Graham test numbers from
+    0, every one of which must be passed), ``page`` (from 1) and ``size``. The reply also lists the sectors found on the chosen
     exchange, for the filter.
     """
     query = request.args.get("q", "").strip().upper()
     wanted = {key: request.args.get(key, "") for key in ("exchange", "stage", "signal", "sector")}
-    graham_min = request.args.get("graham", 0, type=int)
+    graham_tests = [int(test) for test in request.args.get("graham_tests", "").split(",")
+                    if test.strip().isdigit()]
     size = min(MAX_PAGE_SIZE, max(1, request.args.get("size", 50, type=int)))
     with lock:
         rows = list(scan_results)
@@ -753,7 +760,7 @@ def get_market():
             if all(not value or row.get(key) == value for key, value in wanted.items())
             and (not query or query in row["symbol"].upper()
                  or query in (row.get("name") or "").upper())
-            and (not graham_min or (row.get("graham_score") or 0) >= graham_min)]
+            and _passes_graham(row, graham_tests)]
     pages = max(1, -(-len(rows) // size))
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
