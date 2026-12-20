@@ -38,6 +38,15 @@ def test_filters_and_search(client, query, total):
     assert client.get("/api/market?" + query).get_json()["total"] == total
 
 
+def test_graham_filter_keeps_companies_passing_enough_tests(client):
+    for i, row in enumerate(dashboard.scan_results[:10]):
+        row["graham_score"] = i % 8  # 0..7; the rest were never scored
+    data = client.get("/api/market?graham=5").get_json()
+    assert sorted(row["graham_score"] for row in data["rows"]) == [5, 6, 7]
+    assert client.get("/api/market?graham=7").get_json()["total"] == 1
+    assert client.get("/api/market?graham=0").get_json()["total"] == 120
+
+
 def test_bad_paging_values_are_clamped(client):
     data = client.get("/api/market?page=999&size=100000").get_json()
     assert data["size"] == dashboard.MAX_PAGE_SIZE and data["page"] == 1
@@ -119,7 +128,8 @@ def steps(monkeypatch):
         done.append("prices done")
     monkeypatch.setattr(dashboard, "_refresh_market_scan", scan)
     monkeypatch.setattr(dashboard, "_update_removals", lambda: done.append("removals"))
-    monkeypatch.setattr(dashboard, "_update_industries", lambda: done.append("industries"))
+    monkeypatch.setattr(dashboard, "_update_company_data",
+                        lambda: done.append("industries and accounts"))
     monkeypatch.setattr(dashboard, "_refresh_holdings", lambda: done.append("holdings"))
     return done
 
@@ -129,7 +139,8 @@ def test_weekly_update_runs_each_step_after_the_last(steps, monkeypatch):
     monkeypatch.setattr(dashboard, "_missing_prices", lambda: (0, 100))
     dashboard._weekly_update(sleep=lambda seconds: steps.append("wait"))
     assert steps == ["lists", "index ^AXJO", "index ^GSPC",
-                     "start prices", "prices done", "removals", "holdings", "industries"]
+                     "start prices", "prices done", "removals", "holdings",
+                     "industries and accounts"]
 
 
 def test_prices_are_retried_hourly_while_yahoo_is_not_answering(steps, monkeypatch):

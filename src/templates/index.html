@@ -603,6 +603,12 @@
                 <select id="market-sector" aria-label="Industry">
                     <option value="">All industries</option>
                 </select>
+                <select id="market-graham" aria-label="Graham tests passed">
+                    <option value="">Any Graham score</option>
+                    <option value="7">Graham: all 7 tests</option>
+                    <option value="6">Graham: 6 or more</option>
+                    <option value="5">Graham: 5 or more</option>
+                </select>
                 <select id="market-signal" aria-label="Signal">
                     <option value="">All signals</option>
                     <option value="BUY">BUY only</option>
@@ -612,6 +618,7 @@
                 <span id="scan-status" role="status"></span>
                 <span id="no-buys" hidden>No buy signals: neither market is in Stage 2, and the rules only buy in a rising market.</span>
                 Buy signals come first, then Stage 2 by relative strength. Figures are for the last completed week.
+                Graham is how many of Benjamin Graham's seven tests for the defensive investor a company passes; hover over it for each test.
             </div>
             <div class="table-scroll">
             <table id="market-table">
@@ -621,6 +628,7 @@
                         <th>Company</th>
                         <th>Exchange</th>
                         <th>Industry</th>
+                        <th>Graham</th>
                         <th>Stage</th>
                         <th>Signal</th>
                         <th>Weekly close</th>
@@ -631,7 +639,7 @@
                     </tr>
                 </thead>
                 <tbody>
-                    <tr><td colspan="11" class="loading">Loading...</td></tr>
+                    <tr><td colspan="12" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
             </div>
@@ -1024,6 +1032,16 @@
             return `${escapeHtml(r.industry || '—')}<br><span class="news-meta">${escapeHtml(r.sector)}</span>`;
         }
 
+        function grahamCell(r) {
+            if (r.graham_score == null) return '<span class="news-meta">—</span>';
+            const marks = {true: '✓', false: '✗', null: '?'};
+            const detail = r.graham_tests.map(([name, passed, note]) =>
+                `${marks[passed]} ${name}: ${note}`).join('\n');
+            const tone = r.graham_score >= 5 ? 'positive' : 'neutral';
+            const pe = r.pe == null ? '' : `<br><span class="news-meta">P/E ${r.pe.toFixed(1)}</span>`;
+            return `<span class="${tone}" title="${escapeHtml(detail).replace(/"/g, '&quot;')}">${r.graham_score}/7</span>${pe}`;
+        }
+
         function fillSectors(sectors) {
             const select = document.getElementById('market-sector');
             const chosen = select.value;
@@ -1046,6 +1064,7 @@
                 stage: document.getElementById('market-stage').value,
                 signal: document.getElementById('market-signal').value,
                 sector: document.getElementById('market-sector').value,
+                graham: document.getElementById('market-graham').value,
                 page: marketPage,
             });
             let data;
@@ -1065,7 +1084,7 @@
 
             const tbody = document.querySelector('#market-table tbody');
             if (data.rows.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="11" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="12" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
                 return;
             }
             tbody.innerHTML = data.rows.map(r => {
@@ -1078,6 +1097,7 @@
                         <td>${escapeHtml(r.name)}</td>
                         <td>${escapeHtml(r.exchange)}</td>
                         <td>${industryCell(r)}</td>
+                        <td>${grahamCell(r)}</td>
                         <td class="${stageClass(r.stage)}">${stageLabel(r.stage)}</td>
                         <td class="${r.signal === 'BUY' ? 'positive' : 'neutral'}">${signalLabel(r)}</td>
                         <td class="price">${marketPrice(r.price)}</td>
@@ -1277,7 +1297,7 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(searchMarket, 250);
         });
-        ['market-exchange', 'market-stage', 'market-signal', 'market-sector'].forEach(
+        ['market-exchange', 'market-stage', 'market-signal', 'market-sector', 'market-graham'].forEach(
             id => document.getElementById(id).addEventListener('change', searchMarket));
         document.getElementById('market-prev').addEventListener('click', () => { marketPage--; loadMarket(); });
         document.getElementById('market-next').addEventListener('click', () => { marketPage++; loadMarket(); });

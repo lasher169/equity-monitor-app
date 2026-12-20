@@ -22,7 +22,7 @@ from logger import get_logger, rotating_file_handler
 from data.bulk import START as HISTORY_START, get_companies, pending, update_cache
 from data import ibkr_flex
 from data.signal_history import save_week
-from data import industries, removals
+from data import fundamentals, industries, removals
 from data.universe import listed_symbols, refresh_listings
 from data.equity_data import (
     AU_INDEX_SYMBOL,
@@ -33,6 +33,7 @@ from data.equity_data import (
     load_weekly_ohlcv,
 )
 from strategy.holdings import review_holdings
+from strategy.graham import screen as graham_screen
 from strategy.indicators import Indicators
 from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
@@ -371,6 +372,41 @@ def _update_industries() -> None:
         logger.warning("Industries not updated: %s", exc)
 
 
+def _attach_graham(rows: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Score the scan rows on Graham's tests at their latest price, in place."""
+    saved = fundamentals.load(str(SCAN_RESULTS_FILE.parent))
+    with lock:
+        for row in scan_results if rows is None else rows:
+            result = graham_screen(saved.get(row["symbol"]), row.get("price"))
+            row["graham_score"] = result["score"] if result else None
+            row["graham_tests"] = result["tests"] if result else None
+            row["pe"] = result["pe"] if result else None
+            row["pb"] = result["pb"] if result else None
+
+
+def _update_company_data() -> None:
+    """Look up industries, then company accounts, one after the other.
+
+    Both come from Yahoo, so they take turns rather than doubling the rate of
+    requests. Accounts are looked up in scan order, so buy signals and Stage 2
+    companies are scored first.
+    """
+    _update_industries()
+    try:
+        exchanges = os.getenv("SCAN_EXCHANGES", DEFAULT_SCAN_EXCHANGES).split(",")
+        with lock:
+            ranked = [row["symbol"] for row in scan_results]
+        listed = [row["symbol"] for row in get_companies(exchanges)]
+        known = set(listed)
+        order = [symbol for symbol in ranked if symbol in known]
+        order += sorted(known - set(order))
+        if fundamentals.update(order, str(SCAN_RESULTS_FILE.parent)):
+            _attach_graham()
+            socketio.emit('data', get_dashboard_data())
+    except Exception as exc:
+        logger.warning("Company accounts not updated: %s", exc)
+
+
 def _load_saved_scan() -> None:
     """Show the previous scan until a new one is ready."""
     try:
@@ -381,6 +417,7 @@ def _load_saved_scan() -> None:
         if not scan_results:
             scan_results.extend(saved)
     _attach_industries()
+    _attach_graham()
     logger.info("Loaded %d saved scan results", len(saved))
 
 
@@ -398,6 +435,7 @@ def _scan_cached(companies: List[dict]) -> None:
     if not ranked:
         return
     _attach_industries(ranked)
+    _attach_graham(ranked)
     with lock:
         scan_results[:] = ranked
     SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -515,7 +553,7 @@ def refresh_market_data(start: str = "2010-01-01", wait: bool = False) -> None:
             _refreshing = False
     steps = ([_refresh_market_scan, _update_removals] if _scan_enabled() else []) + \
         ([_refresh_holdings] if _holdings_enabled() else []) + \
-        ([_update_industries] if _scan_enabled() else [])
+        ([_update_company_data] if _scan_enabled() else [])
     if wait:
         for step in steps:
             step()
@@ -699,11 +737,13 @@ def get_market():
     """One page of scanned companies, best first.
 
     Query: ``q`` (ticker or name), ``exchange``, ``stage``, ``signal``,
-    ``sector``, ``page`` (from 1) and ``size``. The reply also lists the
-    sectors found on the chosen exchange, for the filter.
+    ``sector``, ``graham`` (fewest Graham tests passed), ``page`` (from 1)
+    and ``size``. The reply also lists the sectors found on the chosen
+    exchange, for the filter.
     """
     query = request.args.get("q", "").strip().upper()
     wanted = {key: request.args.get(key, "") for key in ("exchange", "stage", "signal", "sector")}
+    graham_min = request.args.get("graham", 0, type=int)
     size = min(MAX_PAGE_SIZE, max(1, request.args.get("size", 50, type=int)))
     with lock:
         rows = list(scan_results)
@@ -712,7 +752,8 @@ def get_market():
     rows = [row for row in rows
             if all(not value or row.get(key) == value for key, value in wanted.items())
             and (not query or query in row["symbol"].upper()
-                 or query in (row.get("name") or "").upper())]
+                 or query in (row.get("name") or "").upper())
+            and (not graham_min or (row.get("graham_score") or 0) >= graham_min)]
     pages = max(1, -(-len(rows) // size))
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
