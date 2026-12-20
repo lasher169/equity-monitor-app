@@ -191,3 +191,33 @@ def test_industry_filter_and_list(client, monkeypatch):
     assert data["total"] == 60
     assert client.get("/api/market").get_json()["sectors"] == ["Materials", "Technology"]
     assert client.get("/api/market?exchange=NYSE").get_json()["sectors"] == ["Technology"]
+
+
+def test_share_filter_keeps_leaders_or_big_shares(client):
+    rows = dashboard.scan_results
+    rows[0].update(industry_share=0.6, industry_rank=1)
+    rows[1].update(industry_share=0.3, industry_rank=2)
+    rows[2].update(industry_share=0.05, industry_rank=1)
+
+    def total(share):
+        return client.get("/api/market?share=" + share).get_json()["total"]
+
+    assert total("leader") == 2
+    assert total("25") == 2
+    assert total("50") == 1
+    assert total("") == 120
+
+
+def test_margin_filter_ranks_against_the_industry(client):
+    rows = dashboard.scan_results
+    for i, rank in enumerate([1, 2, 5, 8]):
+        rows[i].update(margin_rank=rank, margin_peers=8, margin=0.3 - i * 0.1,
+                       margin_median=0.05)
+
+    def total(margin):
+        return client.get("/api/market?margin=" + margin).get_json()["total"]
+
+    assert total("top") == 1
+    assert total("quarter") == 2  # top 2 of 8
+    assert total("median") == 3  # margins 0.3, 0.2 and 0.1 beat 0.05
+    assert total("") == 120

@@ -672,6 +672,19 @@
                         <button type="button" id="market-graham-clear">Clear</button>
                     </div>
                 </details>
+                <select id="market-share" aria-label="Industry share">
+                    <option value="">Any industry share</option>
+                    <option value="leader">Industry leaders (#1)</option>
+                    <option value="50">50% or more of industry</option>
+                    <option value="25">25% or more of industry</option>
+                    <option value="10">10% or more of industry</option>
+                </select>
+                <select id="market-margin" aria-label="Margin vs industry">
+                    <option value="">Any margin</option>
+                    <option value="top">Highest margin in industry</option>
+                    <option value="quarter">Margin in top quarter of industry</option>
+                    <option value="median">Margin above industry median</option>
+                </select>
                 <select id="market-signal" aria-label="Signal">
                     <option value="">All signals</option>
                     <option value="BUY">BUY only</option>
@@ -682,6 +695,8 @@
                 <span id="no-buys" hidden>No buy signals: neither market is in Stage 2, and the rules only buy in a rising market.</span>
                 Buy signals come first, then Stage 2 by relative strength. Figures are for the last completed week.
                 Graham is how many of Benjamin Graham's seven tests for the defensive investor a company passes; hover over it for each test, or tick tests in the Graham filter to show only companies that pass them.
+                Industry share is a company's revenue as a share of all the listed companies in its industry on the same market; private and overseas competitors are not counted.
+                Margin vs industry is the company's average operating margin over the last few years, ranked against the same companies: a dominant company can charge well above its costs.
             </div>
             <div class="table-scroll">
             <table id="market-table">
@@ -692,6 +707,8 @@
                         <th>Exchange</th>
                         <th>Industry</th>
                         <th>Graham</th>
+                        <th>Industry share</th>
+                        <th>Margin vs industry</th>
                         <th>Stage</th>
                         <th>Signal</th>
                         <th>Weekly close</th>
@@ -702,7 +719,7 @@
                     </tr>
                 </thead>
                 <tbody>
-                    <tr><td colspan="12" class="loading">Loading...</td></tr>
+                    <tr><td colspan="14" class="loading">Loading...</td></tr>
                 </tbody>
             </table>
             </div>
@@ -1105,6 +1122,23 @@
             return `<span class="${tone}" title="${escapeHtml(detail).replace(/"/g, '&quot;')}">${r.graham_score}/7</span>${pe}`;
         }
 
+        function shareCell(r) {
+            if (r.industry_share == null) return '<span class="news-meta">—</span>';
+            const pct = r.industry_share * 100;
+            const tone = r.industry_rank === 1 ? 'positive' : 'neutral';
+            const title = `Revenue ${fmtMoney(r.revenue)}: ${pct.toFixed(1)}% of the ${r.industry_peers} listed companies in this industry with accounts`;
+            return `<span class="${tone}" title="${escapeHtml(title).replace(/"/g, '&quot;')}">${pct < 1 ? pct.toFixed(1) : pct.toFixed(0)}%</span>` +
+                `<br><span class="news-meta">#${r.industry_rank} of ${r.industry_peers}</span>`;
+        }
+
+        function marginCell(r) {
+            if (r.margin == null) return '<span class="news-meta">—</span>';
+            const tone = r.margin_rank === 1 ? 'positive' : (r.margin < 0 ? 'negative' : 'neutral');
+            const title = `Average operating margin ${(r.margin * 100).toFixed(1)}%; industry median ${(r.margin_median * 100).toFixed(1)}% across ${r.margin_peers} companies`;
+            return `<span class="${tone}" title="${escapeHtml(title).replace(/"/g, '&quot;')}">${(r.margin * 100).toFixed(0)}%</span>` +
+                `<br><span class="news-meta">#${r.margin_rank} of ${r.margin_peers}</span>`;
+        }
+
         function grahamTicked() {
             return Array.from(document.querySelectorAll('#market-graham input:checked'))
                 .map(box => box.value);
@@ -1140,6 +1174,8 @@
                 signal: document.getElementById('market-signal').value,
                 sector: document.getElementById('market-sector').value,
                 graham_tests: grahamTicked().join(','),
+                share: document.getElementById('market-share').value,
+                margin: document.getElementById('market-margin').value,
                 page: marketPage,
             });
             let data;
@@ -1159,7 +1195,7 @@
 
             const tbody = document.querySelector('#market-table tbody');
             if (data.rows.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="12" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="14" class="loading">No companies to show. If this is the first run, prices are still downloading.</td></tr>';
                 return;
             }
             tbody.innerHTML = data.rows.map(r => {
@@ -1173,6 +1209,8 @@
                         <td>${escapeHtml(r.exchange)}</td>
                         <td>${industryCell(r)}</td>
                         <td>${grahamCell(r)}</td>
+                        <td>${shareCell(r)}</td>
+                        <td>${marginCell(r)}</td>
                         <td class="${stageClass(r.stage)}">${stageLabel(r.stage)}</td>
                         <td class="${r.signal === 'BUY' ? 'positive' : 'neutral'}">${signalLabel(r)}</td>
                         <td class="price">${marketPrice(r.price)}</td>
@@ -1372,7 +1410,7 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(searchMarket, 250);
         });
-        ['market-exchange', 'market-stage', 'market-signal', 'market-sector'].forEach(
+        ['market-exchange', 'market-stage', 'market-signal', 'market-sector', 'market-share', 'market-margin'].forEach(
             id => document.getElementById(id).addEventListener('change', searchMarket));
         document.querySelectorAll('#market-graham input').forEach(
             box => box.addEventListener('change', grahamChanged));

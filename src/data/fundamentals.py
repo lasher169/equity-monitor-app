@@ -37,6 +37,8 @@ FUNDAMENTALS_FILE = "fundamentals.json"
 LOOKUP_GAP = 1.0
 #: Days before a company is checked again, accounts or not.
 REFRESH_DAYS = 30
+#: Raised when the saved figures change, so older records are looked up again.
+ACCOUNTS_VERSION = 3
 #: Failed lookups in a row that mean Yahoo is refusing; the rest wait.
 MAX_FAILURES_IN_ROW = 5
 #: Longest a run may take, so a slow Yahoo cannot hold up the next update.
@@ -91,7 +93,9 @@ def dividend_years(paid_on: Iterable[date], this_year: int) -> int:
 def summarise(net_income: Sequence[Any], shares: Sequence[Any], equity: Optional[Any],
               current_assets: Optional[Any], current_liabilities: Optional[Any],
               long_term_debt: Optional[Any], dividends_paid: int,
-              rate: float = 1.0, shares_now: Optional[Any] = None) -> Dict[str, Any]:
+              rate: float = 1.0, shares_now: Optional[Any] = None,
+              revenue: Sequence[Any] = (),
+              operating_income: Sequence[Any] = ()) -> Dict[str, Any]:
     """Reduce a company's annual accounts to what the Graham screen needs.
 
     Args:
@@ -107,12 +111,25 @@ def summarise(net_income: Sequence[Any], shares: Sequence[Any], equity: Optional
         shares_now: Shares on issue today. Book value is divided by these, as
             a company that has issued shares since its last report would
             otherwise look cheaper than it is. Defaults to the latest year end.
+        revenue: Annual revenue, newest first, in the reporting currency.
+        operating_income: Annual operating income, newest first.
 
     Returns:
         ``eps`` (newest first, trading currency; years missing either figure
         end the list), ``book_per_share``, ``current_ratio``,
-        ``long_term_debt``, ``net_current_assets`` and ``dividend_years``.
+        ``long_term_debt``, ``net_current_assets``, ``dividend_years``,
+        ``revenue`` (latest, trading currency) and ``operating_margins``
+        (operating income over revenue, newest first; years missing either
+        figure, or with no revenue, end the list).
     """
+    margins: List[float] = []
+    for sales, profit in zip(revenue, operating_income):
+        sales, profit = _number(sales), _number(profit)
+        if sales is None or profit is None or sales <= 0:
+            break
+        margins.append(profit / sales)
+    latest_revenue = _number(revenue[0]) if revenue else None
+
     eps: List[float] = []
     for income, count in zip(net_income, shares):
         income, count = _number(income), _number(count)
@@ -135,6 +152,8 @@ def summarise(net_income: Sequence[Any], shares: Sequence[Any], equity: Optional
         "net_current_assets": (assets - liabilities
                                if assets is not None and liabilities is not None else None),
         "dividend_years": dividends_paid,
+        "revenue": latest_revenue * rate if latest_revenue is not None else None,
+        "operating_margins": margins,
     }
 
 
@@ -185,6 +204,7 @@ def _yahoo(symbol: str) -> Dict[str, Any]:
         return values[0] if values else None
 
     debt = _row(balance, "Long Term Debt")
+    sales = _row(income, "Total Revenue", "Operating Revenue")
     return summarise(
         net_income, shares,
         latest("Stockholders Equity", "Common Stock Equity"),
@@ -193,11 +213,15 @@ def _yahoo(symbol: str) -> Dict[str, Any]:
         dividend_years((day.date() for day in paid.index), date.today().year),
         _rate(info.get("financialCurrency"), info.get("currency")),
         info.get("sharesOutstanding"),
+        sales,
+        _row(income, "Operating Income", "Total Operating Income As Reported"),
     )
 
 
 def _due(record: Optional[dict], now: float) -> bool:
-    return not record or now - (record.get("checked") or 0) >= REFRESH_DAYS * 86400
+    if not record or record.get("version", 1) < ACCOUNTS_VERSION:
+        return True
+    return now - (record.get("checked") or 0) >= REFRESH_DAYS * 86400
 
 
 def update(symbols: List[str], cache_dir: str,
@@ -249,7 +273,7 @@ def update(symbols: List[str], cache_dir: str,
                 break
             continue
         failures = 0
-        found[symbol] = dict(accounts, checked=clock())
+        found[symbol] = dict(accounts, checked=clock(), version=ACCOUNTS_VERSION)
         if len(found) % SAVE_EVERY == 0:
             flush()
     if found:

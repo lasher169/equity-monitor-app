@@ -68,6 +68,12 @@ def test_accounts_become_per_share_figures_in_the_trading_currency():
     assert accounts["current_ratio"] == 2.5
     assert accounts["long_term_debt"] == 0.0  # no debt line: no debt
     assert accounts["net_current_assets"] == 300.0
+    assert accounts["revenue"] is None
+    accounts = fundamentals.summarise([1.0], [1.0], None, None, None, None, 0, rate=2.0,
+                                      revenue=[50.0, 40.0, 0.0, 30.0],
+                                      operating_income=[10.0, 2.0, 1.0, 3.0])
+    assert accounts["revenue"] == 100.0  # latest, in the trading currency
+    assert accounts["operating_margins"] == [0.2, 0.05]  # stops at the year with no sales
 
 
 def test_book_value_uses_todays_share_count():
@@ -98,6 +104,15 @@ def test_lookups_are_saved_refreshed_monthly_and_new_companies_go_first(tmp_path
     assert run(["OLD", "NEW"]) == 2
     assert looked_up == ["OLD", "NEW", "OLD"]
     assert fundamentals.load(str(tmp_path))["NEW"]["eps"] == [1.0]
+
+
+def test_accounts_saved_before_a_new_figure_are_looked_up_again(tmp_path):
+    (tmp_path / fundamentals.FUNDAMENTALS_FILE).write_text(
+        '{"OLD": {"eps": [1.0], "checked": 999999}}')  # no version: before revenue
+    looked_up = []
+    fundamentals.update(["OLD"], str(tmp_path), lambda s: looked_up.append(s) or {},
+                        sleep=lambda s: None, clock=lambda: 1_000_000.0)
+    assert looked_up == ["OLD"]
 
 
 def test_lookups_stop_when_yahoo_refuses_and_keep_progress(tmp_path):

@@ -35,6 +35,7 @@ from data.equity_data import (
 from strategy.holdings import review_holdings
 from strategy.graham import screen as graham_screen
 from strategy.indicators import Indicators
+from strategy.market_share import industry_shares, margin_ranks
 from strategy.scanner import latest_signal_fields, rank_results, scan_universe
 from strategy.weinstein import WeinsteinStrategy
 
@@ -368,20 +369,38 @@ def _update_industries() -> None:
         us = [row["symbol"] for row in get_companies(exchanges) if row["exchange"] != "ASX"]
         if industries.update_us(us, str(SCAN_RESULTS_FILE.parent)):
             _attach_industries()
+            _attach_accounts()  # industry shares follow the industries
     except Exception as exc:
         logger.warning("Industries not updated: %s", exc)
 
 
-def _attach_graham(rows: Optional[List[Dict[str, Any]]] = None) -> None:
-    """Score the scan rows on Graham's tests at their latest price, in place."""
+def _attach_accounts(rows: Optional[List[Dict[str, Any]]] = None) -> None:
+    """Add the Graham score, industry revenue share and margin rank to the
+    scan rows, in place.
+
+    The industry measures need every row's industry, so industries are
+    attached first.
+    """
     saved = fundamentals.load(str(SCAN_RESULTS_FILE.parent))
     with lock:
-        for row in scan_results if rows is None else rows:
+        rows = scan_results if rows is None else rows
+        shares = industry_shares(rows, {symbol: accounts.get("revenue")
+                                        for symbol, accounts in saved.items()})
+        margins = margin_ranks(rows, {symbol: accounts.get("operating_margins")
+                                      for symbol, accounts in saved.items()})
+        for row in rows:
             result = graham_screen(saved.get(row["symbol"]), row.get("price"))
             row["graham_score"] = result["score"] if result else None
             row["graham_tests"] = result["tests"] if result else None
             row["pe"] = result["pe"] if result else None
             row["pb"] = result["pb"] if result else None
+            row["revenue"] = (saved.get(row["symbol"]) or {}).get("revenue")
+            share = shares.get(row["symbol"])
+            row["industry_share"], row["industry_rank"], row["industry_peers"] = \
+                share if share else (None, None, None)
+            margin = margins.get(row["symbol"])
+            (row["margin"], row["margin_rank"], row["margin_peers"],
+             row["margin_median"]) = margin if margin else (None, None, None, None)
 
 
 def _update_company_data() -> None:
@@ -401,7 +420,7 @@ def _update_company_data() -> None:
         order = [symbol for symbol in ranked if symbol in known]
         order += sorted(known - set(order))
         if fundamentals.update(order, str(SCAN_RESULTS_FILE.parent)):
-            _attach_graham()
+            _attach_accounts()
             socketio.emit('data', get_dashboard_data())
     except Exception as exc:
         logger.warning("Company accounts not updated: %s", exc)
@@ -417,7 +436,7 @@ def _load_saved_scan() -> None:
         if not scan_results:
             scan_results.extend(saved)
     _attach_industries()
-    _attach_graham()
+    _attach_accounts()
     logger.info("Loaded %d saved scan results", len(saved))
 
 
@@ -435,7 +454,7 @@ def _scan_cached(companies: List[dict]) -> None:
     if not ranked:
         return
     _attach_industries(ranked)
-    _attach_graham(ranked)
+    _attach_accounts(ranked)
     with lock:
         scan_results[:] = ranked
     SCAN_RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -738,13 +757,45 @@ def _passes_graham(row: Dict[str, Any], wanted: List[int]) -> bool:
     return all(test < len(tests) and tests[test][1] is True for test in wanted)
 
 
+def _has_share(row: Dict[str, Any], wanted: str) -> bool:
+    """Whether the row leads its industry ("leader") or holds at least the
+    given percentage of its industry's revenue; any row when nothing is wanted."""
+    if not wanted:
+        return True
+    if wanted == "leader":
+        return row.get("industry_rank") == 1
+    try:
+        return (row.get("industry_share") or 0) * 100 >= float(wanted)
+    except ValueError:
+        return True
+
+
+def _has_margin(row: Dict[str, Any], wanted: str) -> bool:
+    """Whether the row's operating margin ranks as wanted in its industry:
+    "top" (highest), "quarter" (top quarter) or "median" (above the median);
+    any row when nothing is wanted."""
+    if wanted not in ("top", "quarter", "median"):
+        return True
+    rank, peers = row.get("margin_rank"), row.get("margin_peers")
+    if not rank or not peers:
+        return False
+    if wanted == "top":
+        return rank == 1
+    if wanted == "quarter":
+        return rank <= max(1, peers // 4)
+    return row["margin"] > row["margin_median"]
+
+
 @app.route('/api/market')
 def get_market():
     """One page of scanned companies, best first.
 
     Query: ``q`` (ticker or name), ``exchange``, ``stage``, ``signal``,
     ``sector``, ``graham_tests`` (comma-separated Graham test numbers from
-    0, every one of which must be passed), ``page`` (from 1) and ``size``. The reply also lists the sectors found on the chosen
+    0, every one of which must be passed), ``share`` ("leader", or the
+    smallest share of industry revenue in percent), ``margin`` ("top",
+    "quarter" or "median": highest margin in the industry, top quarter of
+    it, or above its median), ``page`` (from 1) and ``size``. The reply also lists the sectors found on the chosen
     exchange, for the filter.
     """
     query = request.args.get("q", "").strip().upper()
@@ -760,7 +811,9 @@ def get_market():
             if all(not value or row.get(key) == value for key, value in wanted.items())
             and (not query or query in row["symbol"].upper()
                  or query in (row.get("name") or "").upper())
-            and _passes_graham(row, graham_tests)]
+            and _passes_graham(row, graham_tests)
+            and _has_share(row, request.args.get("share", ""))
+            and _has_margin(row, request.args.get("margin", ""))]
     pages = max(1, -(-len(rows) // size))
     page = min(pages, max(1, request.args.get("page", 1, type=int)))
     return jsonify({"total": len(rows), "page": page, "pages": pages, "size": size,
